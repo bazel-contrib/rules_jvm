@@ -98,7 +98,7 @@ func (p *prefetcher) run(rel string, e *prefetchedParse) {
 }
 
 // parse returns the response to in, from a prefetch if one with the same request is running
-// or finished less than maxAge ago, or else by sending the request.
+// or finished successfully less than maxAge ago, or else by sending the request.
 func (p *prefetcher) parse(ctx context.Context, in *ParsePackageRequest) (*pb.Package, error) {
 	p.mu.Lock()
 	e := p.pending[in.Rel]
@@ -123,10 +123,14 @@ func (p *prefetcher) parse(ctx context.Context, in *ParsePackageRequest) (*pb.Pa
 	}
 	select {
 	case <-e.done:
-		return e.resp, e.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if e.err != nil {
+		// The error may be transient, so parse again instead of failing on a prefetch.
+		return p.rpc.ParsePackage(ctx, &pb.ParsePackageRequest{Rel: in.Rel, Files: in.Files})
+	}
+	return e.resp, nil
 }
 
 // stop cancels the prefetches that haven't started, and waits for the running ones to finish.

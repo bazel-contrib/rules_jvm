@@ -15,7 +15,8 @@ import (
 )
 
 // fakeParser answers ParsePackage with a response derived from the request, and records the
-// requests it receives. If gate is set, each call waits for it to be closed (or for its
+// requests it receives. Requests for a rel starting with "error" fail, and the first request
+// for one starting with "flaky" fails. If gate is set, each call waits for it to be closed (or for its
 // context to be cancelled) before answering.
 type fakeParser struct {
 	gate  chan struct{}
@@ -39,6 +40,7 @@ func (f *fakeParser) ParsePackage(ctx context.Context, in *pb.ParsePackageReques
 	key := requestKey(in.GetRel(), in.GetFiles())
 	f.mu.Lock()
 	f.calls[key]++
+	n := f.calls[key]
 	f.inFlight++
 	f.mu.Unlock()
 	defer func() {
@@ -58,7 +60,7 @@ func (f *fakeParser) ParsePackage(ctx context.Context, in *pb.ParsePackageReques
 	if f.delay != nil {
 		time.Sleep(f.delay())
 	}
-	if strings.HasPrefix(in.GetRel(), "error") {
+	if strings.HasPrefix(in.GetRel(), "error") || (strings.HasPrefix(in.GetRel(), "flaky") && n == 1) {
 		return nil, fmt.Errorf("cannot parse %s", key)
 	}
 	return &pb.Package{Name: key, ImportedClasses: in.GetFiles()}, nil
@@ -122,7 +124,8 @@ func randomPackages(rng *rand.Rand, n int) []testPackage {
 }
 
 // TestPrefetchGivesSameResults parses packages while others are being prefetched, and checks
-// that every response is the one the server gives for the request, sent once.
+// that every response is the one the server gives for the request, sent once (twice at most
+// for a request that fails, since a failed prefetch is parsed again).
 func TestPrefetchGivesSameResults(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	pkgs := randomPackages(rng, 300)
@@ -159,9 +162,32 @@ func TestPrefetchGivesSameResults(t *testing.T) {
 		}
 	}
 	for _, pkg := range pkgs {
-		if n := fake.callCount(pkg.rel, pkg.files); n != 1 {
+		n := fake.callCount(pkg.rel, pkg.files)
+		if strings.HasPrefix(pkg.rel, "error") {
+			if n < 1 || n > 2 {
+				t.Errorf("%s was sent %d times, want 1 or 2", pkg.rel, n)
+			}
+		} else if n != 1 {
 			t.Errorf("%s was sent %d times, want 1", pkg.rel, n)
 		}
+	}
+}
+
+// TestFailedPrefetchIsParsedAgain checks that a prefetch that failed is not used.
+func TestFailedPrefetchIsParsedAgain(t *testing.T) {
+	fake := newFakeParser()
+	p := newPrefetcher(fake, 1)
+	defer p.stop()
+
+	files := []string{"A.java"}
+	p.schedule("flaky", files)
+	waitForStart(t, fake, requestKey("flaky", files))
+
+	if got, want := parseResult(t, p, "flaky", files), "flaky:A.java|A.java"; got != want {
+		t.Errorf("parse returned %q, want %q", got, want)
+	}
+	if n := fake.callCount("flaky", files); n != 2 {
+		t.Errorf("request was sent %d times, want 2", n)
 	}
 }
 
