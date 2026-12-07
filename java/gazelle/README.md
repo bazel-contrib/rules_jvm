@@ -204,6 +204,12 @@ in-repo target that declares the class wins over a cross-resolver.
 
 ## Troubleshooting
 
+If a single `BUILD` file contains several `# gazelle:resolve` directives for the
+same import, Gazelle silently uses the last one. The Java extension logs a
+warning naming the ignored and the used label so such mistakes are noticeable.
+Directives in a subdirectory still override those inherited from a parent
+without a warning.
+
 If one forgets to run `bazel fetch @maven//...`, the code will complain and tell
 you to run this command.
 

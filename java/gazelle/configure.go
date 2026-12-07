@@ -154,6 +154,8 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 
 	// Process directives from BUILD file
 	if f != nil {
+		warnOnDuplicateResolveDirectives(jc.lang.logger, f)
+
 		for _, d := range f.Directives {
 			switch d.Key {
 			case javaconfig.JavaExcludeArtifact:
