@@ -16,6 +16,7 @@ go_library(
         "lang.go",
         "resolve.go",
         "resolve_associates.go",
+        "resolve_directives.go",
     ],
     importpath = "github.com/bazel-contrib/rules_jvm/java/gazelle",
     visibility = ["//visibility:public"],
@@ -42,6 +43,17 @@ go_library(
         "@gazelle//resolve",
         "@gazelle//rule",
         "@gazelle//walk",
+    ],
+)
+
+go_test(
+    name = "resolve_directives_test",
+    size = "small",
+    srcs = ["resolve_directives_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "@com_github_rs_zerolog//:zerolog",
+        "@gazelle//rule",
     ],
 )
 
@@ -79,6 +91,7 @@ go_test(
         "export_boundary_api_test.go",
         "generate_test.go",
         "lang_test.go",
+        "resolve_directives_test.go",
         "resolve_split_test.go",
         "resolve_test.go",
     ],
