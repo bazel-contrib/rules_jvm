@@ -217,6 +217,30 @@ If one forgets to "Update the Maven mapping", they use out of date data for the
 rules resolution, and the hash check will fail. An error is printed and the
 resolution does not happen.
 
+### Log level
+
+The extension (and the Java parser it launches) log to stderr. To see more or
+less output, set the `GAZELLE_LANGUAGES_JAVA_LOG_LEVEL` environment variable
+when running Gazelle:
+
+```bash
+GAZELLE_LANGUAGES_JAVA_LOG_LEVEL=debug bazel run //:gazelle
+```
+
+The variable is read from the environment of the Gazelle process. `bazel run`
+passes your shell environment through to the binary, so the above is enough.
+If Gazelle is run as part of a `bazel test` (for example a test checking that
+the build files are up to date), forward it with `--test_env`:
+
+```bash
+bazel test --test_env=GAZELLE_LANGUAGES_JAVA_LOG_LEVEL=debug //...
+```
+
+Accepted values (case-insensitive) are `trace`, `debug`, `info`, `warn`,
+`error`, `fatal`, `panic`, `off` and `disabled`. The default is `info`. The
+Java parser has no `fatal` or `panic` level, so those map to `error` there, and
+`disabled` maps to `off`. Any other value makes Gazelle exit with an error.
+
 ## Contibutors documentation
 
 The following are the targets of interest:
