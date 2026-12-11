@@ -2,7 +2,10 @@ package maven
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -79,6 +82,8 @@ func TestResolverClassifier(t *testing.T) {
 	// Tiebreak: a class listed in BOTH the plain and the test-fixtures jar
 	// resolves to the plain label
 	assertResolvesClass(t, r, none, "com.example.fixtures.SharedHelper", "@maven//:com_example_lib")
+	assertResolvesClass(t, r, map[string]struct{}{"@maven//:com_example_lib": {}},
+		"com.example.fixtures.SharedHelper", "@maven//:com_example_lib_test_fixtures")
 	// rules_jvm_external omits nested classes from its index. Resolve a nested
 	// source-level name through its indexed outer class instead.
 	assertResolvesClass(t, r, none, "com.example.fixtures.Widget.Nested",
@@ -147,6 +152,67 @@ func TestResolverIndexOnly(t *testing.T) {
 	assertResolvesClass(t, r, none, "com.example.fixtures.WidgetFixtures", "@maven//:com_example_lib_test_fixtures")
 }
 
+func TestResolverRetainsExactClassOwners(t *testing.T) {
+	root := t.TempDir()
+	install := filepath.Join(root, "maven_install.json")
+	if err := os.WriteFile(install, []byte(`{"version":"2","artifacts":{
+"javax.inject:javax.inject":{"version":"1"},
+"org.jetbrains.kotlin:kotlin-compiler":{"version":"2"}
+}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(root, "maven_index.json")
+	if err := os.WriteFile(index, []byte(`{
+  "version": 1,
+  "split_package_classes": {
+    "javax.inject:javax.inject": {"javax.inject": ["Inject"]},
+    "javax.inject:javax.inject:jar": {"javax.inject": ["Inject"]},
+    "org.jetbrains.kotlin:kotlin-compiler": {"javax.inject": ["Inject"]}
+  }
+}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewResolver(WithInstallFile(install), WithIndexFile(index))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, class := range []string{"javax.inject.Inject", "javax.inject.Inject.Nested"} {
+		for name, tc := range map[string]struct {
+			excluded map[string]struct{}
+			want     label.Label
+			owners   []string
+		}{
+			"distinct owners are ambiguous": {owners: []string{"@maven//:javax_inject_javax_inject", "@maven//:org_jetbrains_kotlin_kotlin_compiler"}},
+			"excluding later owner preserves earlier owner": {
+				excluded: map[string]struct{}{"@maven//:org_jetbrains_kotlin_kotlin_compiler": {}},
+				want:     label.New("maven", "", "javax_inject_javax_inject"),
+			},
+			"excluding earlier owner preserves later owner": {
+				excluded: map[string]struct{}{"@maven//:javax_inject_javax_inject": {}},
+				want:     label.New("maven", "", "org_jetbrains_kotlin_kotlin_compiler"),
+			},
+			"excluding every owner leaves no match": {
+				excluded: map[string]struct{}{"@maven//:javax_inject_javax_inject": {}, "@maven//:org_jetbrains_kotlin_kotlin_compiler": {}},
+			},
+		} {
+			t.Run(class+"/"+name, func(t *testing.T) {
+				cn, _ := types.ParseClassName(class)
+				got, err := r.ResolveClass(*cn, tc.excluded, "maven")
+				if got != tc.want {
+					t.Errorf("owner = %s, want %s", got, tc.want)
+				}
+				if tc.owners == nil {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if ambiguity, ok := err.(*MultipleExternalImportsError); !ok || !reflect.DeepEqual(ambiguity.PossiblePackages, tc.owners) {
+					t.Fatalf("error = %v, want owners %v", err, tc.owners)
+				}
+			})
+		}
+	}
+}
+
 func assertResolvesClass(t *testing.T, r Resolver, excludeArtifacts map[string]struct{}, className, wantLabelStr string) {
 	t.Helper()
 	cn, err := types.ParseClassName(className)
@@ -161,4 +227,305 @@ func assertResolvesClass(t *testing.T, r Resolver, excludeArtifacts map[string]s
 	if got != want {
 		t.Errorf("Incorrect label for class %v; want %v got %v", className, want, got)
 	}
+}
+
+func TestResolverMockKCompileCompanions(t *testing.T) {
+	r, err := NewResolver(
+		WithInstallFile("testdata/mockk_maven_install.json"),
+		WithIndexFile("testdata/mockk_maven_index.json"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compileResolver, ok := r.(CompileResolver)
+	if !ok {
+		t.Fatal("Maven resolver does not implement CompileResolver")
+	}
+
+	none := make(map[string]struct{})
+	assertResolvesClass(t, r, none, "io.mockk.every", "@maven//:io_mockk_mockk_jvm")
+	assertResolvesClass(t, r, none, "io.mockk.MockKAnnotations", "@maven//:io_mockk_mockk_jvm")
+	assertResolvesClass(t, r, none, "io.mockk.Runs", "@maven//:io_mockk_mockk_dsl_jvm")
+	assertResolvesClass(t, r, none, "io.mockk.MockKStubScope", "@maven//:io_mockk_mockk_dsl_jvm")
+	assertResolvesClass(t, r, none, "io.mockk.junit5.MockKExtension", "@maven//:io_mockk_mockk_jvm")
+
+	mockk := types.NewPackageName("io.mockk")
+	t.Run("package-only import has a unique dependency root", func(t *testing.T) {
+		got, err := compileResolver.ResolveCompilePackage(mockk, none, "maven")
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLabelStrings(t, got, []string{
+			"@maven//:io_mockk_mockk_jvm",
+			"@maven//:io_mockk_mockk_dsl_jvm",
+		})
+	})
+
+	t.Run("jvm symbol gets its dsl compile companion", func(t *testing.T) {
+		got := compileResolver.CompileCompanions(mockk, []label.Label{
+			mustParseLabel(t, "@maven//:io_mockk_mockk_jvm"),
+		}, none, "maven")
+		assertLabelStrings(t, got, []string{
+			"@maven//:io_mockk_mockk_jvm",
+			"@maven//:io_mockk_mockk_dsl_jvm",
+		})
+	})
+
+	t.Run("dsl symbol does not pull its dependent backwards", func(t *testing.T) {
+		got := compileResolver.CompileCompanions(mockk, []label.Label{
+			mustParseLabel(t, "@maven//:io_mockk_mockk_dsl_jvm"),
+		}, none, "maven")
+		assertLabelStrings(t, got, []string{"@maven//:io_mockk_mockk_dsl_jvm"})
+	})
+
+	t.Run("unique MockK subpackage stays on jvm", func(t *testing.T) {
+		got, err := compileResolver.ResolveCompilePackage(types.NewPackageName("io.mockk.junit5"), none, "maven")
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLabelStrings(t, got, []string{"@maven//:io_mockk_mockk_jvm"})
+	})
+
+	t.Run("unique owner must be selected", func(t *testing.T) {
+		pkg := types.NewPackageName("io.mockk.junit5")
+		for _, selected := range [][]label.Label{
+			nil,
+			{mustParseLabel(t, "@maven//:io_mockk_mockk_dsl_jvm")},
+		} {
+			got := compileResolver.CompileCompanions(pkg, selected, none, "maven")
+			if len(got) != 0 {
+				t.Fatalf("unselected owner with selection %v: got %v", selected, got)
+			}
+		}
+		got := compileResolver.CompileCompanions(pkg, []label.Label{
+			mustParseLabel(t, "@maven//:io_mockk_mockk_jvm"),
+		}, none, "maven")
+		assertLabelStrings(t, got, []string{"@maven//:io_mockk_mockk_jvm"})
+	})
+
+	t.Run("excluded companion stays excluded", func(t *testing.T) {
+		excluded := map[string]struct{}{
+			"@maven//:io_mockk_mockk_dsl_jvm": {},
+		}
+		got := compileResolver.CompileCompanions(mockk, []label.Label{
+			mustParseLabel(t, "@maven//:io_mockk_mockk_jvm"),
+		}, excluded, "maven")
+		assertLabelStrings(t, got, []string{"@maven//:io_mockk_mockk_jvm"})
+	})
+
+	t.Run("unrelated split owners remain ambiguous", func(t *testing.T) {
+		got, err := compileResolver.ResolveCompilePackage(types.NewPackageName("com.example.split"), none, "maven")
+		if got != nil {
+			t.Fatalf("ResolveCompilePackage() = %v, want no labels", got)
+		}
+		if _, ok := err.(*MultipleExternalImportsError); !ok {
+			t.Fatalf("ResolveCompilePackage() error = %T %v, want *MultipleExternalImportsError", err, err)
+		}
+	})
+}
+
+func mustParseLabel(t *testing.T, value string) label.Label {
+	t.Helper()
+	l, err := label.Parse(value)
+	if err != nil {
+		t.Fatalf("parsing label %q: %v", value, err)
+	}
+	return l
+}
+
+func assertLabelStrings(t *testing.T, got []label.Label, want []string) {
+	t.Helper()
+	gotStrings := make([]string, 0, len(got))
+	for _, l := range got {
+		gotStrings = append(gotStrings, l.String())
+	}
+	if !reflect.DeepEqual(gotStrings, want) {
+		t.Errorf("labels mismatch:\n got: %v\nwant: %v", gotStrings, want)
+	}
+}
+
+func TestExactClassLookupDoesNotUseEnclosingClass(t *testing.T) {
+	r := &resolver{classIndex: map[string][]string{"example.Outer": {"example:outer"}}}
+	nested, _ := types.ParseClassName("example.Outer.Nested")
+	got, err := r.ResolveExactClass(*nested, nil, "maven")
+	if err != nil || got != label.NoLabel {
+		t.Fatalf("exact nested lookup = %s, %v", got, err)
+	}
+	assertResolvesClass(t, r, nil, "example.Outer.Nested", "@maven//:example_outer")
+}
+
+func TestExcludedExactClassDoesNotFallBackToAnotherArtifact(t *testing.T) {
+	r := &resolver{classIndex: map[string][]string{"example.Outer": {"example:outer"}, "example.Outer.Nested": {"example:nested"}}}
+	excluded := map[string]struct{}{"@maven//:example_nested": {}}
+	nested, _ := types.ParseClassName("example.Outer.Nested")
+	got, err := r.ResolveClass(*nested, excluded, "maven")
+	if err != nil || got != label.NoLabel {
+		t.Fatalf("excluded exact class = %s, %v", got, err)
+	}
+}
+
+func TestSamePackageDependencyArtifactsRepeatedQueries(t *testing.T) {
+	r := newDependencyGraphResolver(t)
+	for _, tc := range []struct {
+		name string
+		pkg  string
+		root string
+		want []string
+	}{
+		{"root first and sorted companions through a cycle", "example", "z:root", []string{"z:root", "a:companion", "b:companion"}},
+		{"different root", "example", "a:companion", []string{"a:companion", "b:companion", "z:root"}},
+		{"non-owner root", "example", "hidden:bridge", []string{"b:companion"}},
+		{"different package", "other", "z:root", []string{"hidden:bridge"}},
+		{"missing package", "missing", "z:root", []string{}},
+		{"missing root", "example", "missing", []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for range 2 {
+				got := r.samePackageDependencyArtifacts(types.NewPackageName(tc.pkg), tc.root, nil, "maven")
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("dependency artifacts = %v, want %v", got, tc.want)
+				}
+				if len(got) > 0 {
+					got[0] = "corrupted"
+				}
+			}
+		})
+	}
+}
+
+func TestSamePackageDependencyArtifactsAppliesCurrentExclusions(t *testing.T) {
+	r := newDependencyGraphResolver(t)
+	pkg := types.NewPackageName("example")
+	excluded := map[string]struct{}{}
+	for _, tc := range []struct {
+		repo string
+		add  string
+		want []string
+	}{
+		{"maven", "", []string{"z:root", "a:companion", "b:companion"}},
+		{"maven", "@maven//:a_companion", []string{"z:root", "b:companion"}},
+		{"maven", "@maven//:hidden_bridge", []string{"z:root", "b:companion"}},
+		{"maven", "@maven//:z_root", []string{"b:companion"}},
+		{"alternate", "", []string{"z:root", "a:companion", "b:companion"}},
+		{"alternate", "@alternate//:b_companion", []string{"z:root", "a:companion"}},
+		{"maven", "@maven//:b_companion", []string{}},
+	} {
+		if tc.add != "" {
+			excluded[tc.add] = struct{}{}
+		}
+		got := r.samePackageDependencyArtifacts(pkg, "z:root", excluded, tc.repo)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("repo %q, exclusions %v: got %v, want %v", tc.repo, excluded, got, tc.want)
+		}
+	}
+	clear(excluded)
+	got := r.samePackageDependencyArtifacts(pkg, "z:root", excluded, "maven")
+	if want := []string{"z:root", "a:companion", "b:companion"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cleared exclusions: got %v, want %v", got, want)
+	}
+}
+
+func TestSamePackageDependencyArtifactsSeparatesResolvers(t *testing.T) {
+	first := newDependencyGraphResolver(t)
+	second := newDependencyGraphResolver(t)
+	second.dependencies = nil
+	pkg := types.NewPackageName("example")
+	first.samePackageDependencyArtifacts(pkg, "z:root", nil, "maven")
+	got := second.samePackageDependencyArtifacts(pkg, "z:root", nil, "maven")
+	if want := []string{"z:root"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("second resolver: got %v, want %v", got, want)
+	}
+}
+
+func TestRepeatedDependencyQueriesAvoidGraphAllocations(t *testing.T) {
+	r := newLargeDependencyGraphResolver(t, 256)
+	for _, tc := range []struct {
+		pkg  string
+		want int
+	}{
+		{"example", 2},
+		{"missing", 0},
+	} {
+		t.Run(tc.pkg, func(t *testing.T) {
+			allocations := testing.AllocsPerRun(10, func() {
+				got := r.samePackageDependencyArtifacts(types.NewPackageName(tc.pkg), "z:root", nil, "maven")
+				if len(got) != tc.want {
+					t.Fatalf("dependency artifacts = %v, want %d owners", got, tc.want)
+				}
+			})
+			// Repeated queries should allocate the result, without rebuilding graph maps.
+			if allocations > 8 {
+				t.Fatalf("repeated query allocated %.0f times, want at most 8", allocations)
+			}
+		})
+	}
+}
+
+func BenchmarkSamePackageDependencyArtifacts(b *testing.B) {
+	for _, size := range []int{32, 256} {
+		b.Run(fmt.Sprintf("graph_%d", size), func(b *testing.B) {
+			r := newLargeDependencyGraphResolver(b, size)
+			pkg := types.NewPackageName("example")
+			r.samePackageDependencyArtifacts(pkg, "z:root", nil, "maven")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				r.samePackageDependencyArtifacts(pkg, "z:root", nil, "maven")
+			}
+		})
+	}
+}
+
+func BenchmarkSamePackageDependencyArtifactsCacheMiss(b *testing.B) {
+	for _, size := range []int{32, 256} {
+		b.Run(fmt.Sprintf("graph_%d", size), func(b *testing.B) {
+			r := newLargeDependencyGraphResolver(b, size)
+			pkg := types.NewPackageName("example")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				r.dependencyClosures = nil
+				r.samePackageDependencyArtifacts(pkg, "z:root", nil, "maven")
+			}
+		})
+	}
+}
+
+func newDependencyGraphResolver(t testing.TB) *resolver {
+	t.Helper()
+	configured, err := NewResolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := configured.(*resolver)
+	for _, artifact := range []string{"z:root", "a:companion", "b:companion", "unrelated:owner"} {
+		r.data.Add("example", artifact)
+	}
+	r.data.Add("other", "hidden:bridge")
+	r.dependencies = map[string][]string{
+		"z:root":        {"hidden:bridge", "a:companion"},
+		"a:companion":   {"z:root"},
+		"hidden:bridge": {"b:companion"},
+	}
+	return r
+}
+
+func newLargeDependencyGraphResolver(t testing.TB, size int) *resolver {
+	t.Helper()
+	configured, err := NewResolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := configured.(*resolver)
+	r.data.Add("example", "z:root")
+	r.data.Add("example", "a:companion")
+	previous := "z:root"
+	for i := range size {
+		next := fmt.Sprintf("graph:node%d", i)
+		r.dependencies[previous] = []string{next}
+		previous = next
+	}
+	r.dependencies[previous] = []string{"z:root", "a:companion"}
+	return r
 }
