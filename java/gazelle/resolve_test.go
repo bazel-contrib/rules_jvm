@@ -974,7 +974,7 @@ func TestProcessorOverridesSelectPluginLabels(t *testing.T) {
 			}
 			consumer := rule.NewRule("java_library", "consumer")
 			configs := c.Exts[languageName].(javaconfig.Configs)
-			lang.Resolver.(*Resolver).populatePluginsAttr(
+			lang.Resolver.populatePluginsAttr(
 				c, index, input, configs[""], label.New("", "consumer", "consumer"), false, consumer,
 			)
 			if got := consumer.AttrStrings("plugins"); !reflect.DeepEqual(got, []string{tc.want}) {

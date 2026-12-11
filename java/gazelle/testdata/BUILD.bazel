@@ -1,4 +1,5 @@
 load("@gazelle//:def.bzl", "gazelle_binary", "gazelle_generation_test")
+load("@rules_go//go:def.bzl", "go_test")
 load(":gazelle_build_mode.bzl", "gazelle_embedded_javaparser")
 
 # It's important not to add any BUILD.bazel files in any subdirectory of this one. If you find tests failing which look like files are missing, it's likely a BUILD.bazel file has accidentally been added.
@@ -20,6 +21,24 @@ gazelle_binary(
 gazelle_embedded_javaparser(
     name = "gazelle_embedded_javaparser",
     gazelle_binary = ":gazelle",
+)
+
+go_test(
+    name = "aggregate_cleanup_repeated_test",
+    size = "medium",
+    timeout = "short",
+    srcs = ["cleanup_generation_test.go"],
+    args = ["-gazelle_binary_path=$(rlocationpath :gazelle)"],
+    data = [":gazelle"] + glob(["aggregate_proto_cleanup/**"]),
+    env = {
+        "GAZELLE_JAVA_LOG_CALLER": "false",
+        "GAZELLE_JAVA_LOG_FORMAT": "json",
+        "GAZELLE_JAVA_LOG_TIMESTAMP": "false",
+    },
+    deps = [
+        "@gazelle//testtools",
+        "@rules_go//go/runfiles",
+    ],
 )
 
 # Each of these tests has the following structure:

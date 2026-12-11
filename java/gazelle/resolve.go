@@ -66,7 +66,9 @@ type Resolver struct {
 	classIndex map[types.PackageName]*packageClassIndex
 	// configs provides a map from pkg to config. This allows us to use the config in
 	// Embeds.
-	configs map[string]*config.Config
+	configs              map[string]*config.Config
+	obsoleteBuildFiles   map[string]*rule.File
+	obsoleteBuildConfigs map[string]*config.Config
 }
 
 // packageClassIndex maps class names to their providing labels for a single package.
@@ -142,13 +144,16 @@ func (jr *Resolver) Embeds(r *rule.Rule, from label.Label) []label.Label {
 }
 
 func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.RemoteCache, r *rule.Rule, imports interface{}, from label.Label) {
+	if r.Kind() == "alias" {
+		return
+	}
 	resolveInput := imports.(types.ResolveInput)
 
 	packageConfig := c.Exts[languageName].(javaconfig.Configs)[from.Pkg]
 	if packageConfig == nil {
 		jr.lang.logger.Fatal().Msg("failed retrieving package config")
 	}
-	isTestRule := packageConfig.IsTestRule(r.Kind())
+	isTestRule := isTestRuleKind(c, packageConfig, r.Kind())
 	if ruleIsTestOnly(r) {
 		isTestRule = true
 	}
@@ -178,6 +183,10 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 	jr.populateAssociatesAttr(c, ix, resolveInput, r, isTestRule, from)
 
 	jr.populatePluginsAttr(c, ix, resolveInput, packageConfig, from, isTestRule, r)
+}
+
+func isTestRuleKind(c *config.Config, packageConfig *javaconfig.Config, kind string) bool {
+	return classifierFor(c).isTestRule(packageConfig, kind)
 }
 
 // addMavenCompileCompanions puts the same-package dependency companions of a
@@ -242,7 +251,10 @@ func (jr *Resolver) addMavenCompileCompanions(c *config.Config, pc *javaconfig.C
 			deps.Add(simplifyLabel(c.RepoName, companion, from))
 		}
 	}
-	setLabelAttrIncludingExistingValues(r, "deps", deps)
+	if err := setLabelAttrIncludingExistingValues(r, "deps", deps); err != nil {
+		jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid label in deps")
+		jr.lang.hasHadErrors = true
+	}
 }
 
 // populateAssociatesAttr makes a Kotlin test target a friend (associate) of the production
@@ -306,9 +318,20 @@ func (jr *Resolver) populateAssociatesAttr(c *config.Config, ix *resolve.RuleInd
 	}
 }
 
+func replaceStringListAttr(r *rule.Rule, attrName string, values []string) {
+	r.DelAttr(attrName)
+	if len(values) > 0 {
+		r.SetAttr(attrName, values)
+	}
+}
+
 func ruleHasKotlinSources(r *rule.Rule) bool {
-	for _, src := range r.AttrStrings("srcs") {
-		if strings.HasSuffix(src, ".kt") {
+	srcs, _ := r.Attr("srcs").(*build.ListExpr)
+	if srcs == nil {
+		return false
+	}
+	for _, expr := range srcs.List {
+		if src, ok := expr.(*build.StringExpr); ok && strings.HasSuffix(src.Value, ".kt") {
 			return true
 		}
 	}
@@ -320,13 +343,20 @@ func ruleHasKotlinSources(r *rule.Rule) bool {
 // current releases store it as `*build.Ident{Name:"True"}`. Accept either shape so
 // downstream logic (isTestRule) works across Gazelle versions.
 func ruleIsTestOnly(r *rule.Rule) bool {
-	switch v := r.Attr("testonly").(type) {
+	testonly, known := ruleTestOnlyValue(r)
+	return known && testonly
+}
+
+func ruleTestOnlyValue(r *rule.Rule) (testonly, known bool) {
+	switch value := r.Attr("testonly").(type) {
+	case nil:
+		return false, true
 	case *build.Ident:
-		return v.Name == "True"
+		return value.Name == "True", value.Name == "True" || value.Name == "False"
 	case *build.LiteralExpr:
-		return v.Token == "True"
+		return value.Token == "True", value.Token == "True" || value.Token == "False"
 	}
-	return false
+	return false, false
 }
 
 // resolveKotlinReflectionFunctionClass handles Kotlin reflection function types
@@ -601,7 +631,10 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 		}
 	}
 
-	setLabelAttrIncludingExistingValues(r, attrName, labels)
+	if err := setLabelAttrIncludingExistingValues(r, attrName, labels); err != nil {
+		jr.lang.logger.Error().Err(err).Str("attr", attrName).Stringer("from", from).Msg("invalid label in attribute")
+		jr.lang.hasHadErrors = true
+	}
 
 }
 
@@ -626,7 +659,10 @@ func (jr *Resolver) populatePluginsAttr(c *config.Config, ix *resolve.RuleIndex,
 		pluginLabels.Add(simplifyLabel(c.RepoName, dep, from))
 	}
 
-	setLabelAttrIncludingExistingValues(r, "plugins", pluginLabels)
+	if err := setLabelAttrIncludingExistingValues(r, "plugins", pluginLabels); err != nil {
+		jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid label in plugins")
+		jr.lang.hasHadErrors = true
+	}
 }
 
 func labelLess(l, r label.Label) bool {
@@ -644,6 +680,16 @@ func labelLess(l, r label.Label) bool {
 	return l.String() < r.String()
 }
 
+func normalizeLabelPreference(l label.Label, repoName string, from label.Label) label.Label {
+	l = l.Abs(from.Repo, from.Pkg)
+	if l.Repo == repoName || l.Repo == from.Repo {
+		l.Repo = ""
+	}
+	l.Relative = false
+	l.Canonical = false
+	return l
+}
+
 func simplifyLabel(repoName string, l label.Label, from label.Label) label.Label {
 	if l.Repo == repoName || l.Repo == "" {
 		if l.Pkg == from.Pkg {
@@ -656,11 +702,11 @@ func simplifyLabel(repoName string, l label.Label, from label.Label) label.Label
 }
 
 // Note: This function may modify labels.
-func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *sorted_set.SortedSet[label.Label]) {
+func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *sorted_set.SortedSet[label.Label]) error {
 	for _, implicitDep := range r.AttrStrings(attrName) {
 		l, err := label.Parse(implicitDep)
 		if err != nil {
-			panic(fmt.Sprintf("error converting implicit %s %q to label: %v", attrName, implicitDep, err))
+			return fmt.Errorf("error converting implicit %s %q to label: %w", attrName, implicitDep, err)
 		}
 		labels.Add(l)
 	}
@@ -677,6 +723,7 @@ func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *
 	if len(exprs) > 0 {
 		r.SetAttr(attrName, exprs)
 	}
+	return nil
 }
 
 // resolveSinglePackageWithAmbiguity resolves a package import and returns whether there was ambiguity.

@@ -8,6 +8,7 @@ pkg_files(
         "config.xml",
     ],
     strip_prefix = "",
+    visibility = ["//:__subpackages__"],
 )
 
 java_library(

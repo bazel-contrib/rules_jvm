@@ -1,0 +1,14 @@
+load("@example//jvm:custom_test_suite.bzl", "custom_test_suite")
+
+custom_test_suite(
+    name = "suite",
+    srcs = ["ExampleTest.kt"],
+    test_suffixes = [
+        "Test.java",
+        "Test.kt",
+    ],
+    runtime_deps = [
+        "//runtime:manual",
+        "//src/test/resources:resources_lib",
+    ],
+)

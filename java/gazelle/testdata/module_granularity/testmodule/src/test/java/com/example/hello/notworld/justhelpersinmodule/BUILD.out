@@ -11,3 +11,11 @@ java_library(
     ],
     visibility = ["//:__subpackages__"],
 )
+
+alias(
+    name = "justhelpersinmodule-tests-test-lib",
+    testonly = True,
+    actual = ":justhelpersinmodule",
+    deprecation = "This test helper alias is deprecated; use :justhelpersinmodule instead.",
+    visibility = ["//:__subpackages__"],
+)

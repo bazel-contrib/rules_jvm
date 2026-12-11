@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "compilation",
+    srcs = [
+        "planning.go",
+        "resource_facts.go",
+        "source_facts.go",
+        "source_sets.go",
+    ],
+    importpath = "github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation",
+    visibility = ["//java/gazelle:__subpackages__"],
+    deps = [
+        "//java/gazelle/private/java",
+        "//java/gazelle/private/scc",
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+    ],
+)
+
+go_test(
+    name = "compilation_test",
+    size = "small",
+    srcs = [
+        "planning_test.go",
+        "resource_facts_test.go",
+        "source_sets_test.go",
+    ],
+    embed = [":compilation"],
+    deps = ["//java/gazelle/private/types"],
+)

@@ -119,6 +119,44 @@ func TestInternalFunctionKeying(t *testing.T) {
 	}
 }
 
+func TestMixedVisibilityInternalCouplingRespectsPublicationBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		owner, importer  string
+		ambiguous, cycle bool
+		wantGroups       int
+	}{
+		{"distinct publications", "telemetry", "app", true, false, 2},
+		{"same publication", "telemetry", "telemetry", true, false, 1},
+		{"unknown importer", "telemetry", "", true, false, 1},
+		{"unknown owner", "", "app", true, false, 1},
+		{"unknown boundaries", "", "", true, false, 1},
+		{"internal-only across publications", "telemetry", "app", false, false, 1},
+		{"actual cycle across publications", "telemetry", "app", true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := mkPkg("telemetry", nil, nil, []string{"telemetry.initialize"})
+			owner.InternalAccessBoundary = tc.owner
+			if tc.ambiguous {
+				owner.AmbiguousInternalClasses = owner.InternalClasses
+			}
+			importer := mkPkg("app", nil, []string{"telemetry.initialize"}, nil)
+			importer.InternalAccessBoundary = tc.importer
+			dependencies := map[string][]string{"app": {"telemetry"}}
+			if tc.cycle {
+				dependencies["telemetry"] = []string{"app"}
+			}
+			graph, err := NewWithDependencies(map[string]*java.Package{"app": importer, "telemetry": owner}, dependencies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(graph.Groups()); got != tc.wantGroups {
+				t.Errorf("got %d groups, want %d: %v", got, tc.wantGroups, groupsByName(graph))
+			}
+		})
+	}
+}
+
 func TestDeterministic(t *testing.T) {
 	packages := map[string]*java.Package{
 		"m/a": mkPkg("a", []string{"b"}, nil, nil),
@@ -198,4 +236,80 @@ func TestAssertAcyclicFiresOnMisclassifiedEdge(t *testing.T) {
 	if !strings.Contains(err.Error(), "cycle") {
 		t.Errorf("error %q does not mention a cycle", err.Error())
 	}
+}
+
+func TestNestedReferencesCoupleInternalOuterClasses(t *testing.T) {
+	for _, internal := range []bool{false, true} {
+		var declarations []string
+		if internal {
+			declarations = []string{"shared.Outer"}
+		}
+		packages := map[string]*java.Package{
+			"m/outer":    mkPkg("shared", nil, nil, declarations),
+			"m/consumer": mkPkg("consumer", nil, []string{"shared.Outer.Inner.Nested"}, nil),
+		}
+		for _, resolved := range []bool{false, true} {
+			var g *Graph
+			var err error
+			if resolved {
+				g, err = NewWithDependencies(packages, map[string][]string{"m/consumer": {"m/outer"}})
+			} else {
+				g, err = New(packages)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if internal {
+				want = 1
+			}
+			if got := len(g.Groups()); got != want {
+				t.Errorf("internal=%v, resolved=%v: groups = %v, want %d", internal, resolved, groupsByName(g), want)
+			}
+		}
+	}
+}
+
+func TestDirectionalInternalFriendsPreserveRealDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		friend, reverse, cycle bool
+		wantGroups             int
+	}{
+		{"ordinary internal coupling", false, false, false, 1},
+		{"directional friend", true, false, false, 2},
+		{"reverse access is not friendship", true, true, false, 1},
+		{"real dependency cycle", true, false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := mkPkg("example", nil, nil, []string{"example.Main"})
+			fixture := mkPkg("example", nil, []string{"example.Main.Nested"}, []string{"example.Fixture"})
+			if tc.friend {
+				fixture.InternalAccessFriends = map[string]bool{"main": true}
+			}
+			dependencies := map[string][]string{"fixture": {"main"}}
+			if tc.reverse {
+				main.ImportedClasses.Add(*mustClassName(t, "example.Fixture"))
+			}
+			if tc.cycle {
+				dependencies["main"] = []string{"fixture"}
+			}
+			g, err := NewWithDependencies(map[string]*java.Package{"main": main, "fixture": fixture}, dependencies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(g.Groups()); got != tc.wantGroups {
+				t.Fatalf("groups = %v, want %d", groupsByName(g), tc.wantGroups)
+			}
+		})
+	}
+}
+
+func mustClassName(t *testing.T, name string) *types.ClassName {
+	t.Helper()
+	cn, err := types.ParseClassName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cn
 }

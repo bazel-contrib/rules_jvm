@@ -1,24 +1,29 @@
 package gazelle
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"os"
+	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/scc"
+	privateproto "github.com/bazel-contrib/rules_jvm/java/gazelle/private/proto"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
+	"github.com/bazelbuild/bazel-gazelle/config"
 	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/bazelbuild/bazel-gazelle/language"
 	"github.com/bazelbuild/bazel-gazelle/language/proto"
+	"github.com/bazelbuild/bazel-gazelle/merger"
 	"github.com/bazelbuild/bazel-gazelle/rule"
 	"github.com/bazelbuild/bazel-gazelle/walk"
 	bzl "github.com/bazelbuild/buildtools/build"
@@ -47,21 +52,12 @@ func javaFileLess(l, r javaFile) bool {
 
 func addAnnotationProcessorClassesAndExtraImports(
 	cfg *javaconfig.Config,
-	javaPkg *java.Package,
+	facts compilation.SourceFacts,
 	annotationProcessorClasses *sorted_set.SortedSet[types.ClassName],
-	productionJavaImports *sorted_set.SortedSet[types.PackageName],
-	productionJavaImportedClasses *sorted_set.SortedSet[types.ClassName],
-	testJavaImports *sorted_set.SortedSet[types.PackageName],
-	testJavaImportedClasses *sorted_set.SortedSet[types.ClassName],
+	targetJavaImports *sorted_set.SortedSet[types.PackageName],
+	targetJavaImportedClasses *sorted_set.SortedSet[types.ClassName],
 ) {
-	targetJavaImports := productionJavaImports
-	targetJavaImportedClasses := productionJavaImportedClasses
-	if javaPkg.TestPackage {
-		targetJavaImports = testJavaImports
-		targetJavaImportedClasses = testJavaImportedClasses
-	}
-
-	for _, annotationClass := range javaPkg.AllAnnotations().SortedSlice() {
+	for _, annotationClass := range sourceFactAnnotations(facts).SortedSlice() {
 		annotationProcessorClasses.AddAll(cfg.GetAnnotationProcessorPluginClasses(annotationClass))
 		extraImports := cfg.GetAnnotationProcessorExtraImports(annotationClass)
 		if extraImports == nil {
@@ -74,6 +70,34 @@ func addAnnotationProcessorClassesAndExtraImports(
 	}
 }
 
+// isOwnedByModuleRoot reports whether candidateRel belongs to the aggregate
+// rooted at moduleRootRel. A package-granularity subtree or a nested aggregate
+// root owns its own sources and must not also be folded into the parent module.
+func isOwnedByModuleRoot(cfgs javaconfig.Configs, candidateRel, moduleRootRel string) bool {
+	if candidateRel != moduleRootRel && moduleRootRel != "" &&
+		!(len(candidateRel) > len(moduleRootRel) && candidateRel[len(moduleRootRel)] == '/' && strings.HasPrefix(candidateRel, moduleRootRel)) {
+		return false
+	}
+
+	for current := candidateRel; current != moduleRootRel; {
+		cfg, ok := cfgs[current]
+		if !ok || cfg.ModuleGranularity() == "package" || cfg.IsModuleRoot() {
+			return false
+		}
+
+		parent := path.Dir(current)
+		if parent == "." {
+			parent = ""
+		}
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+
+	return true
+}
+
 type separateJavaTestReasons struct {
 	attributes map[string]bzl.Expr
 	wrapper    string
@@ -82,35 +106,53 @@ type separateJavaTestReasons struct {
 // GenerateRules extracts build metadata from source files in a directory.
 //
 // See language.GenerateRules for more information.
-func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateResult {
+func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.GenerateResult) {
 	log := l.logger.With().Str("step", "GenerateRules").Str("rel", args.Rel).Logger()
+
+	file := args.File
+	if file == nil && len(args.OtherGen) > 0 {
+		// Other languages can create package boundaries before their BUILD files exist.
+		file = rule.EmptyFile(filepath.Join(args.Dir, args.Config.DefaultBuildFileName()), args.Rel)
+		file.Rules = args.OtherGen
+	}
+	if file != nil {
+		l.buildFiles[args.Rel] = file
+	}
 
 	cfgs := args.Config.Exts[languageName].(javaconfig.Configs)
 	cfg := cfgs[args.Rel]
 
-	var res language.GenerateResult
 	if !cfg.ExtensionEnabled() {
 		return res
 	}
+	defer func() {
+		kinds := classifierFor(args.Config)
+		for _, r := range res.Gen {
+			if kinds.hasRole(r.Kind(), roleSourceLibrary) {
+				copyExistingVisibility(args.File, r)
+			}
+		}
+	}()
 
 	if cfg.GenerateProto() {
-		generateProtoLibraries(&l, args, log, &res, cfg)
+		generateProtoLibraries(l, args, log, &res, cfg)
 	}
 
 	var srcFilenamesRelativeToPackage []string
 	hasKotlinFiles := false
 	if cfg.KotlinEnabled() {
-		srcFilenamesRelativeToPackage = filterStrSlice(args.RegularFiles, func(f string) bool {
+		srcFilenamesRelativeToPackage = slices.DeleteFunc(slices.Clone(args.RegularFiles), func(f string) bool {
 			ext := filepath.Ext(f)
 			if ext == ".kt" {
 				hasKotlinFiles = true
-				return true
-			} else {
-				return ext == ".java"
+				return false
 			}
+			return ext != ".java"
 		})
 	} else {
-		srcFilenamesRelativeToPackage = filterStrSlice(args.RegularFiles, func(f string) bool { return filepath.Ext(f) == ".java" })
+		srcFilenamesRelativeToPackage = slices.DeleteFunc(slices.Clone(args.RegularFiles), func(f string) bool {
+			return filepath.Ext(f) != ".java"
+		})
 	}
 
 	isResourcesRoot := cfg.SourcesetRoot() != "" && args.Rel == path.Join(cfg.SourcesetRoot(), "resources")
@@ -159,62 +201,57 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 			Files: srcFilenamesRelativeToPackage,
 		})
 		if err != nil {
-			log.Fatal().Err(err).Str("package", args.Rel).Msg("Failed to parse package")
+			log.Error().Err(err).Str("package", args.Rel).Msg("Failed to parse package")
+			l.hasHadErrors = true
+			return res
 		}
 	}
 
-	// We exclude intra-package imports to avoid self-dependencies.
-	// This isn't a great heuristic for a few reasons:
-	//  1. We may want to split targets with more granularity than per-package.
-	//  2. "What input files did you have" isn't a great heuristic for "What classes are generated"
-	//     (e.g. inner classes, annotation processor generated classes, etc).
-	// But it will do for now.
-	likelyLocalClassNames := sorted_set.NewSortedSet([]string{})
-	for _, filename := range srcFilenamesRelativeToPackage {
-		if strings.HasSuffix(filename, ".kt") {
-			fileWithoutExtension := strings.TrimSuffix(filename, ".kt")
-			likelyLocalClassNames.Add(fileWithoutExtension)
-			// Top level values and functions in Kotlin are accessible from Java under the <filename>Kt class.
-			likelyLocalClassNames.Add(fileWithoutExtension + "Kt")
-		} else {
-			likelyLocalClassNames.Add(strings.TrimSuffix(filename, ".java"))
+	if len(srcFilenamesRelativeToPackage) > 0 {
+		if err := l.recordSourceFacts(args.Config, args.Rel, cfg, javaPkg); err != nil {
+			log.Error().Err(err).Msg("could not record source facts")
+			l.hasHadErrors = true
+			return res
 		}
 	}
 
+	removeTestHelperAliases(args.File)
 	if aggregateAtRoot {
-		if len(srcFilenamesRelativeToPackage) > 0 {
-			l.javaPackageCache[args.Rel] = javaPkg
-		}
-
 		// Resources roots keep their own BUILD file: the module library references
 		// their pkg_files target rather than aggregating the files.
 		if !cfg.IsModuleRoot() && !isResourcesRoot {
 			log.Debug().Msg("module // sub directory, returning early")
 			if args.File != nil {
-				// In module mode, there should be no intermediate build files.
-				if err := os.RemoveAll(args.File.Path); err != nil {
-					log.Fatal().Err(err).Msg("could not delete build file")
+				markStaleLibrariesForDeletion(args.File, &res, args.Config.RepoName, classifierFor(args.Config), nil)
+				// Retain bytes until provider validation and BUILD emission succeed.
+				jr := l.Resolver
+				if jr.obsoleteBuildFiles == nil {
+					jr.obsoleteBuildFiles = make(map[string]*rule.File)
 				}
+				if jr.obsoleteBuildConfigs == nil {
+					jr.obsoleteBuildConfigs = make(map[string]*config.Config)
+				}
+				jr.obsoleteBuildFiles[args.File.Path] = args.File
+				jr.obsoleteBuildConfigs[args.File.Path] = args.Config
 			}
 			return res
 		}
 	}
 
+	plan, err := l.buildCompilationPlan(args.Config, args.Rel, granularity)
+	if err != nil {
+		log.Error().Err(err).Msg("could not build compilation plan")
+		l.hasHadErrors = true
+		return res
+	}
+	libraryNames := plannedLibraryNames(cfg, plan)
+	localDependencies := plannedDependencies(args.Config, plan, libraryNames)
+
 	allMains := sorted_set.NewSortedSetFn[types.ClassName]([]types.ClassName{}, types.ClassNameLess)
 
-	// Files and imports for code which isn't tests, and isn't used as helpers in tests.
-	productionJavaFiles := sorted_set.NewSortedSet([]string{})
-	productionJavaImports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
-	productionJavaImportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
-	nonLocalJavaExports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
-	nonLocalJavaExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
-	// External classes (from other modules / Maven) named in this package's public
-	// API (e.g. extension-function signatures). Kept separate from
-	// nonLocalJavaExportedClasses (which holds the rule's OWN classes and seeds the
-	// provider registry): these feed only ResolveInput.ExportedClassNames so the
-	// exports attr can be disambiguated at class granularity for split Maven
-	// packages, without making this rule falsely advertise it provides them.
-	nonLocalJavaExternalExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	// Per-file test helpers retain the aggregate's external API exports.
+	testHelperExports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
+	testHelperExternalExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 
 	// Files and imports for actual test classes.
 	testJavaFiles := sorted_set.NewSortedSetFn([]javaFile{}, javaFileLess)
@@ -234,120 +271,101 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 
 	annotationProcessorClasses := sorted_set.NewSortedSetFn(nil, types.ClassNameLess)
 
-	if aggregateAtRoot {
-		for mRel, mJavaPkg := range l.javaPackageCache {
-			if !isUnderRel(mRel, args.Rel) {
-				continue
-			}
-			allPackageNames.Add(mJavaPkg.Name)
-
-			if !mJavaPkg.TestPackage {
-				addNonLocalImportsAndExports(productionJavaImports, productionJavaImportedClasses, nonLocalJavaExports, nonLocalJavaExternalExportedClasses, mJavaPkg.ImportedClasses, mJavaPkg.ImportedPackagesWithoutSpecificClasses, mJavaPkg.ExportedClasses, mJavaPkg.Name, likelyLocalClassNames)
-				nonLocalJavaExportedClasses.AddAll(mJavaPkg.DeclaredClasses)
-				for _, f := range mJavaPkg.Files.SortedSlice() {
-					productionJavaFiles.Add(filepath.Join(mRel, f))
-					jf := javaFile{pathRelativeToBazelWorkspaceRoot: filepath.Join(mRel, f), pkg: mJavaPkg.Name}
-					nonLocalJavaExportedClasses.Add(*jf.ClassName())
+	for _, set := range plan.SourceSets() {
+		for _, facts := range set.Facts() {
+			packageName := facts.PackageName()
+			declaredClasses := sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess)
+			allPackageNames.Add(packageName)
+			if set.Name() == testSourceSet {
+				helperClasses, err := l.testHelperClasses(cfg, facts)
+				if err != nil {
+					log.Error().Err(err).Str("package", facts.Directory()).Msg("Failed to parse test helpers")
+					l.hasHadErrors = true
+					return res
 				}
-				allMains.AddAll(mJavaPkg.Mains)
+				testHelperDeclaredClasses.AddAll(helperClasses)
+				addNonLocalImportsAndExports(testJavaImports, testJavaImportedClasses, nil, nil,
+					sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
+					sorted_set.NewSortedSetFn(facts.ImportedPackages(), types.PackageNameLess), nil,
+					packageName, declaredOuterClassNames(declaredClasses))
+				addAnnotationProcessorClassesAndExtraImports(cfg, facts, annotationProcessorClasses,
+					testJavaImports, testJavaImportedClasses)
 			} else {
-				// Tests don't get to export things, as things shouldn't depend on them.
-				addNonLocalImportsAndExports(testJavaImports, testJavaImportedClasses, nil, nil, mJavaPkg.ImportedClasses, mJavaPkg.ImportedPackagesWithoutSpecificClasses, mJavaPkg.ExportedClasses, mJavaPkg.Name, likelyLocalClassNames)
-				for _, f := range mJavaPkg.Files.SortedSlice() {
-					path := filepath.Join(mRel, f)
-					file := javaFile{
-						pathRelativeToBazelWorkspaceRoot: path,
-						pkg:                              mJavaPkg.Name,
-					}
-					accumulateJavaFile(cfg, testJavaFiles, testHelperJavaFiles, separateTestJavaFiles, file, mJavaPkg.PerClassMetadata, log)
-					if cfg.IsJavaTestFile(filepath.Base(path)) {
+				addFilteringOutOwnPackage(testHelperExports, testHelperExternalExportedClasses,
+					sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess), packageName, declaredOuterClassNames(declaredClasses))
+				for _, annotation := range sourceFactAnnotations(facts).SortedSlice() {
+					annotationProcessorClasses.AddAll(cfg.GetAnnotationProcessorPluginClasses(annotation))
+				}
+			}
+			if set.Name() != testSourceSet || !aggregateAtRoot {
+				allMains.AddAll(sorted_set.NewSortedSetFn(facts.MainClasses(), types.ClassNameLess))
+			}
+			for _, filename := range facts.Files() {
+				if strings.HasSuffix(filename, ".kt") {
+					hasKotlinFiles = true
+				}
+				file := javaFile{pathRelativeToBazelWorkspaceRoot: filename, pkg: packageName}
+				if set.Name() == testSourceSet {
+					accumulateJavaFile(cfg, testJavaFiles, testHelperJavaFiles, separateTestJavaFiles, file, facts.PerClassMetadata(), log)
+					if cfg.IsJavaTestFile(filepath.Base(filename)) {
 						testFileClasses.Add(*file.ClassName())
 					}
 				}
-				testHelperDeclaredClasses.AddAll(mJavaPkg.DeclaredClasses)
-			}
-			addAnnotationProcessorClassesAndExtraImports(
-				cfg,
-				mJavaPkg,
-				annotationProcessorClasses,
-				productionJavaImports,
-				productionJavaImportedClasses,
-				testJavaImports,
-				testJavaImportedClasses,
-			)
-		}
-	} else {
-		allPackageNames.Add(javaPkg.Name)
-		if javaPkg.TestPackage {
-			// Tests don't get to export things, as things shouldn't depend on them.
-			addNonLocalImportsAndExports(testJavaImports, testJavaImportedClasses, nil, nil, javaPkg.ImportedClasses, javaPkg.ImportedPackagesWithoutSpecificClasses, javaPkg.ExportedClasses, javaPkg.Name, likelyLocalClassNames)
-		} else {
-			addNonLocalImportsAndExports(productionJavaImports, productionJavaImportedClasses, nonLocalJavaExports, nonLocalJavaExternalExportedClasses, javaPkg.ImportedClasses, javaPkg.ImportedPackagesWithoutSpecificClasses, javaPkg.ExportedClasses, javaPkg.Name, likelyLocalClassNames)
-			nonLocalJavaExportedClasses.AddAll(javaPkg.DeclaredClasses)
-		}
-		allMains.AddAll(javaPkg.Mains)
-		for _, f := range srcFilenamesRelativeToPackage {
-			path := filepath.Join(args.Rel, f)
-			if javaPkg.TestPackage {
-				file := javaFile{
-					pathRelativeToBazelWorkspaceRoot: path,
-					pkg:                              javaPkg.Name,
-				}
-				accumulateJavaFile(cfg, testJavaFiles, testHelperJavaFiles, separateTestJavaFiles, file, javaPkg.PerClassMetadata, log)
-				if cfg.IsJavaTestFile(filepath.Base(path)) {
-					testFileClasses.Add(*file.ClassName())
-				}
-			} else {
-				productionJavaFiles.Add(path)
-				jf := javaFile{pathRelativeToBazelWorkspaceRoot: path, pkg: javaPkg.Name}
-				nonLocalJavaExportedClasses.Add(*jf.ClassName())
 			}
 		}
-		if javaPkg.TestPackage {
-			testHelperDeclaredClasses.AddAll(javaPkg.DeclaredClasses)
-		}
-		addAnnotationProcessorClassesAndExtraImports(
-			cfg,
-			javaPkg,
-			annotationProcessorClasses,
-			productionJavaImports,
-			productionJavaImportedClasses,
-			testJavaImports,
-			testJavaImportedClasses,
-		)
 	}
 
-	nonLocalProductionJavaImports := productionJavaImports.Filter(func(p types.PackageName) bool {
-		return !allPackageNames.Contains(p)
-	})
-	nonLocalProductionJavaImportedClasses := productionJavaImportedClasses.Filter(func(c types.ClassName) bool {
-		return !allPackageNames.Contains(c.PackageName())
-	})
-	nonLocalJavaExports = nonLocalJavaExports.Filter(func(p types.PackageName) bool {
-		return !allPackageNames.Contains(p)
-	})
-	nonLocalJavaExternalExportedClasses = nonLocalJavaExternalExportedClasses.Filter(func(c types.ClassName) bool {
-		return !allPackageNames.Contains(c.PackageName())
-	})
+	testHelperExports = testHelperExports.Filter(func(pkg types.PackageName) bool { return !allPackageNames.Contains(pkg) })
 
 	javaLibraryKind := "java_library"
 	if hasKotlinFiles {
 		javaLibraryKind = "kt_jvm_library"
 	}
 
-	// Production code and tests each get their own sourceset's resources.
-	resourcesDirectRefs, resourcesRuntimeDep := l.sourcesetResources(args, cfgs, cfg, aggregateAtRoot, false)
-	testResourcesDirectRefs, testResourcesRuntimeDep := l.sourcesetResources(args, cfgs, cfg, aggregateAtRoot, true)
-
+	mainLibraryNames := make(map[string]string)
+	var productionLibraries []*rule.Rule
+	resourcesDirectRefs, resourcesRuntimeDep, err := l.sourceSetResources(args, cfgs, cfg, aggregateAtRoot, false)
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to discover source-set resources")
+		l.hasHadErrors = true
+		return res
+	}
+	testResourcesDirectRefs, testResourcesRuntimeDep, err := l.sourceSetResources(args, cfgs, cfg, aggregateAtRoot, true)
+	if err != nil {
+		log.Error().Err(err).Msg("Failed to discover test source-set resources")
+		l.hasHadErrors = true
+		return res
+	}
+	removeStaleSourceSetResources(args.Config.RepoRoot, args.File, cfg, classifierFor(args.Config), resourcesDirectRefs, resourcesRuntimeDep, testResourcesDirectRefs, testResourcesRuntimeDep)
 	// Check if this is a resources root directory and generate a pkg_files target
 	if isResourcesRoot && len(srcFilenamesRelativeToPackage) == 0 {
-		// Collect resource files recursively from this directory and all subdirectories
-		allResourceFiles := collectResourceFiles(args.Rel, "")
+		if hasUnmanagedResourceTarget(args.File) {
+			return res
+		}
+		var allResourceFiles []string
+		var owned bool
+		if walkFiles, usedWalk := collectWalkResourceFiles(args.Rel, ""); usedWalk {
+			sort.Strings(walkFiles)
+			allResourceFiles = walkFiles
+			owned = len(allResourceFiles) > 0
+		} else {
+			resourceFacts, hasOwned, err := compilation.DiscoverResourceFactsFromEntries(
+				args.Config.RepoRoot,
+				args.Rel,
+				resourceSourceSet(cfg),
+				args.RegularFiles,
+				args.Subdirs,
+			)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to discover resource files")
+				l.hasHadErrors = true
+				return res
+			}
+			allResourceFiles = resourceFacts.PackageRelativeFiles()
+			owned = hasOwned
+		}
 
-		if len(allResourceFiles) > 0 {
-			// Sort the files for deterministic output
-			sort.Strings(allResourceFiles)
-
+		if owned {
 			// Always generate a pkg_files target for resources
 			r := rule.NewRule("pkg_files", "resources")
 			r.SetAttr("srcs", allResourceFiles)
@@ -358,11 +376,7 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 			// Since the BUILD file is in the resources directory, the srcs are
 			// already relative to that directory, so no stripping is needed.
 			r.SetAttr("strip_prefix", "")
-
-			// In module mode, the module library in another package references this directly.
-			if aggregateAtRoot {
-				r.SetAttr("visibility", []string{"//:__subpackages__"})
-			}
+			r.SetAttr("visibility", []string{"//:__subpackages__"})
 
 			res.Gen = append(res.Gen, r)
 			res.Imports = append(res.Imports, types.ResolveInput{})
@@ -381,49 +395,13 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 				res.Empty = append(res.Empty, rule.NewRule(javaLibraryKind, "resources_lib"))
 			}
 		}
-	} else if productionJavaFiles.Len() > 0 {
-		if granularity == "scc" {
-			// SCC mode: the subtree is one Kotlin compilation unit, but `internal` is
-			// module-scoped and Bazel forbids target cycles, so we can't always emit one
-			// library per package. Collapse only the packages that must share a module
-			// (import cycles + internal coupling) into the minimal set of targets;
-			// everything else stays its own per-package library.
-			markExistingSCCLibrariesForDeletion(args.File, &res)
-			l.emitModuleProductionLibraries(args, cfg, likelyLocalClassNames, resourcesDirectRefs, resourcesRuntimeDep, &res, log)
-		} else {
-			// "module" (one coarse library for the whole subtree) and "package" (this
-			// single package) both emit exactly one library here.
-			l.generateJavaLibrary(generateJavaLibraryArgs{
-				File:                    args.File,
-				Rel:                     args.Rel,
-				LibraryKind:             javaLibraryKind,
-				Result:                  &res,
-				Config:                  cfg,
-				Name:                    cfg.MapLibraryName(filepath.Base(args.Rel)),
-				Srcs:                    productionJavaFiles.SortedSlice(),
-				ResourcesDirectRefs:     resourcesDirectRefs,
-				ResourcesRuntimeDep:     resourcesRuntimeDep,
-				Packages:                allPackageNames,
-				Imports:                 nonLocalProductionJavaImports,
-				ImportedClasses:         nonLocalProductionJavaImportedClasses,
-				Exports:                 nonLocalJavaExports,
-				ExportedClasses:         nonLocalJavaExportedClasses,
-				ExternalExportedClasses: nonLocalJavaExternalExportedClasses,
-				AnnotationProcessors:    annotationProcessorClasses,
-				TestOnly:                cfg.TestOnly(),
-			})
-		}
+	} else if len(libraryNames) > 0 {
+		mainLibraryNames, productionLibraries = l.emitPlannedSourceLibraries(args, cfg, plan, libraryNames, localDependencies, resourcesDirectRefs, resourcesRuntimeDep, &res)
 	}
 
-	// A suite-mode directory with helper sources but no tests would get a java_test_suite whose
-	// only content is its "<suite>-test-lib" helper library. Emit a plain testonly java_library
-	// instead, as file mode does. Skipped when production sources share the directory, since the
-	// library name would collide.
-	helperOnly := cfg.TestMode() == "suite" && testJavaFiles.Len() == 0 && testHelperJavaFiles.Len() > 0 && productionJavaFiles.Len() == 0 && allJavaSources(testHelperJavaFiles)
-
-	if cfg.GenerateBinary() {
-		l.processJavaBinary(args.File, args.Rel, allMains, testHelperJavaFiles, helperOnly, &res, cfg)
-	}
+	allTestRelatedSrcs := testJavaFiles.Clone()
+	allTestRelatedSrcs.AddAll(testHelperJavaFiles)
+	binaryPosition := len(res.Gen)
 
 	// We add special packages to point to testonly libraries which - this accumulates them,
 	// as well as the existing java imports of tests.
@@ -433,9 +411,10 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 		return !testFileClasses.Contains(c)
 	})
 
+	var testHelperRule *rule.Rule
 	if testHelperJavaFiles.Len() > 0 {
-		// Suites generate their own helper library, unless there are no tests.
-		if cfg.TestMode() == "file" || helperOnly {
+		// Suites generate their own helper library.
+		if cfg.TestMode() == "file" || testJavaFiles.Len() == 0 {
 			srcs := make([]string, 0, testHelperJavaFiles.Len())
 			packages := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 
@@ -445,35 +424,66 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 				testJavaImportedClassesWithHelpers.Add(*tf.ClassName())
 				srcs = append(srcs, tf.pathRelativeToBazelWorkspaceRoot)
 			}
-			// Test helper libraries typically don't have resources
+			if testJavaFiles.Len() == 0 {
+				for _, facts := range sourceSetPlan(plan, testSourceSet).Facts() {
+					addFilteringOutOwnPackage(testHelperExports, testHelperExternalExportedClasses,
+						sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess), facts.PackageName(),
+						declaredOuterClassNames(sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess)))
+				}
+			}
+			name := cfg.MapLibraryName(filepath.Base(args.Rel))
+			for _, generated := range res.Gen {
+				if generated.Name() == name {
+					name = testHelperLibname(cfg.MapTestSuiteName(filepath.Base(args.Rel), aggregateAtRoot))
+					break
+				}
+			}
 			l.generateJavaLibrary(generateJavaLibraryArgs{
-				File:                 args.File,
-				Rel:                  args.Rel,
-				LibraryKind:          javaLibraryKind,
-				Result:               &res,
-				Config:               cfg,
-				Name:                 cfg.MapLibraryName(filepath.Base(args.Rel)),
-				Srcs:                 srcs,
-				Packages:             packages,
-				Imports:              testJavaImports,
-				ImportedClasses:      testJavaImportedClasses,
-				Exports:              nonLocalJavaExports,
-				ExportedClasses:      testHelperDeclaredClasses,
-				AnnotationProcessors: annotationProcessorClasses,
-				TestOnly:             true,
+				File:                    args.File,
+				Kinds:                   classifierFor(args.Config),
+				Rel:                     args.Rel,
+				LibraryKind:             javaLibraryKind,
+				Result:                  &res,
+				Config:                  cfg,
+				Name:                    name,
+				Srcs:                    srcs,
+				Packages:                packages,
+				Imports:                 testJavaImports,
+				ImportedClasses:         testJavaImportedClasses,
+				Exports:                 testHelperExports,
+				ExportedClasses:         testHelperDeclaredClasses,
+				ExternalExportedClasses: testHelperExternalExportedClasses,
+				AnnotationProcessors:    annotationProcessorClasses,
+				TestOnly:                true,
+				ResourcesDirectRefs:     testResourcesDirectRefs,
+				ResourcesRuntimeDep:     testResourcesRuntimeDep,
 			})
+			testHelperRule = res.Gen[len(res.Gen)-1]
+			if cfg.TestMode() == "suite" {
+				copyExistingVisibility(args.File, testHelperRule)
+				suiteName := cfg.MapTestSuiteName(filepath.Base(args.Rel), aggregateAtRoot)
+				defer l.replaceTestCompilation(args.File, suiteName, "java_test_suite", testHelperRule, classifierFor(args.Config))
+				if aliasName := testHelperLibname(suiteName); aliasName != testHelperRule.Name() {
+					alias := rule.NewRule("alias", aliasName)
+					actual := ":" + testHelperRule.Name()
+					alias.SetAttr("actual", actual)
+					alias.SetAttr("deprecation", fmt.Sprintf(testHelperAliasDeprecation, actual))
+					alias.SetAttr("testonly", true)
+					// Compatibility labels need stable visibility across resolution passes.
+					alias.SetAttr("visibility", []string{"//:__subpackages__"})
+					res.Gen = append(res.Gen, alias)
+					res.Imports = append(res.Imports, types.ResolveInput{})
+				}
+			}
 		}
 	}
 
-	allTestRelatedSrcs := testJavaFiles.Clone()
-	allTestRelatedSrcs.AddAll(testHelperJavaFiles)
-
-	if allTestRelatedSrcs.Len() > 0 && !helperOnly {
+	if testJavaFiles.Len() > 0 {
 		switch cfg.TestMode() {
 		case "file":
 			for _, tf := range testJavaFiles.SortedSlice() {
 				separateJavaTestReasons := separateTestJavaFiles[tf]
-				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), tf, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, nil, testResourcesDirectRefs, testResourcesRuntimeDep, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
+				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), tf, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, nil, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
 			}
 
 		case "suite":
@@ -482,14 +492,24 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 				packageNames.Add(tf.pkg)
 			}
 
-			suiteName := cfg.MapTestSuiteName(filepath.Base(args.Rel), aggregateAtRoot)
-
 			srcs := make([]string, 0, allTestRelatedSrcs.Len())
+			concreteTestTargetNames := make(map[string]struct{}, testJavaFiles.Len())
 			for _, src := range allTestRelatedSrcs.SortedSlice() {
 				if _, ok := separateTestJavaFiles[src]; !ok {
-					srcs = append(srcs, strings.TrimPrefix(filepath.ToSlash(src.pathRelativeToBazelWorkspaceRoot), args.Rel+"/"))
+					relativeSrc := strings.TrimPrefix(filepath.ToSlash(src.pathRelativeToBazelWorkspaceRoot), args.Rel+"/")
+					srcs = append(srcs, relativeSrc)
+					if testJavaFiles.Contains(src) {
+						concreteTestTargetNames[testTargetNameFromSource(relativeSrc)] = struct{}{}
+					}
 				}
 			}
+			for src := range separateTestJavaFiles {
+				concreteTestTargetNames[javaTestTargetName(src, aggregateAtRoot)] = struct{}{}
+			}
+
+			dirname := filepath.Base(args.Rel)
+			suiteName := collisionFreeTestSuiteName(cfg, dirname, aggregateAtRoot, concreteTestTargetNames)
+			var suite *rule.Rule
 			sort.Strings(srcs)
 			if len(srcs) > 0 {
 				l.generateJavaTestSuite(
@@ -503,18 +523,19 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 					annotationProcessorClasses,
 					cfg.GetCustomJavaTestFileSuffixes(),
 					testHelperJavaFiles.Len() > 0,
-					testResourcesDirectRefs,
-					testResourcesRuntimeDep,
 					&res,
 				)
-				// Cache the helper classes under the suite's "<suite>-test-lib" label (the helper
-				// library the macro emits). The resolver consults this so it only depends on the
-				// helper lib for classes it actually declares -- a class the production provider
-				// doesn't declare may be a main top-level function, not a test helper.
+				suite = res.Gen[len(res.Gen)-1]
+				// Cache the helper classes under the "<suite>-test-lib" target that
+				// java_test_suite creates. The resolver consults this so it only depends on
+				// the helper lib for classes it actually declares; a class the production
+				// provider doesn't declare may be a main top-level function, not a test helper.
 				if testHelperJavaFiles.Len() > 0 {
 					helperClassSet := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 					for _, tf := range testHelperJavaFiles.SortedSlice() {
-						helperClassSet.Add(*tf.ClassName())
+						if strings.HasSuffix(tf.pathRelativeToBazelWorkspaceRoot, ".java") {
+							helperClassSet.Add(*tf.ClassName())
+						}
 					}
 					helperClassSet.AddAll(testHelperDeclaredClasses)
 					helperLabel := label.New("", args.Rel, testHelperLibname(suiteName))
@@ -524,19 +545,89 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 					}
 				}
 			}
-
-			sortedSeparateTestJavaFiles := sorted_set.NewSortedSetFn([]javaFile{}, javaFileLess)
-			for src := range separateTestJavaFiles {
-				sortedSeparateTestJavaFiles.Add(src)
+			for _, name := range []string{cfg.MapLibraryName(dirname), testHelperLibname(suiteName)} {
+				if slices.ContainsFunc(res.Gen, func(r *rule.Rule) bool { return r != suite && r.Name() == name }) {
+					continue
+				}
+				for _, kind := range []string{"java_library", "kt_jvm_library"} {
+					defer l.replaceTestCompilation(args.File, name, kind, suite, classifierFor(args.Config))
+				}
 			}
-			for _, src := range sortedSeparateTestJavaFiles.SortedSlice() {
+
+			sortedSeparateTestJavaFiles := slices.Collect(maps.Keys(separateTestJavaFiles))
+			slices.SortFunc(sortedSeparateTestJavaFiles, func(l, r javaFile) int {
+				return cmp.Compare(l.pathRelativeToBazelWorkspaceRoot, r.pathRelativeToBazelWorkspaceRoot)
+			})
+			for _, src := range sortedSeparateTestJavaFiles {
 				var testHelperDep *string
 				if testHelperJavaFiles.Len() > 0 {
-					testHelperDep = ptr(testHelperLibname(suiteName))
+					helper := testHelperLibname(suiteName)
+					testHelperDep = &helper
 				}
 				separateJavaTestReasons := separateTestJavaFiles[src]
-				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), src, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, testHelperDep, testResourcesDirectRefs, testResourcesRuntimeDep, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
+				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), src, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, testHelperDep, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
 			}
+		}
+	}
+
+	testDependencies := make(map[string]struct{})
+	for _, unit := range sourceSetPlan(plan, testSourceSet).Units() {
+		for _, dependency := range localDependencies[unit.ID()] {
+			testDependencies[dependency] = struct{}{}
+		}
+	}
+	for _, generated := range res.Gen {
+		if isTestRuleKind(args.Config, cfg, generated.Kind()) {
+			overrides, _ := generated.PrivateAttr("java_test_attributes").(map[string]bzl.Expr)
+			setDirectSourceSetResources(generated, args.File, cfg, testResourcesDirectRefs)
+			_, explicitRuntime := overrides["runtime_deps"]
+			_, explicitResources := overrides["resources"]
+			if testResourcesRuntimeDep != "" && !explicitRuntime {
+				runtimeDep, err := label.Parse(testResourcesRuntimeDep)
+				if err != nil {
+					log.Error().Err(err).Str("label", testResourcesRuntimeDep).Msg("Failed to parse resources runtime dep label")
+				} else if explicitResources {
+					deps := slices.DeleteFunc(slices.Clone(generated.AttrStrings("runtime_deps")), func(dep string) bool {
+						parsed, err := label.Parse(dep)
+						return err == nil && parsed.Abs("", args.Rel) == runtimeDep
+					})
+					replaceStringListAttr(generated, "runtime_deps", deps)
+				} else {
+					if err := setLabelAttrIncludingExistingValues(generated, "runtime_deps", sorted_set.NewSortedSetFn([]label.Label{runtimeDep}, labelLess)); err != nil {
+						log.Error().Err(err).Str("target", generated.Name()).Msg("invalid label in runtime_deps")
+						l.hasHadErrors = true
+					}
+				}
+			}
+		}
+		if isTestRuleKind(args.Config, cfg, generated.Kind()) || generated == testHelperRule {
+			deps := make(map[string]struct{}, len(testDependencies))
+			for _, dep := range generated.AttrStrings("deps") {
+				deps[dep] = struct{}{}
+			}
+			maps.Copy(deps, testDependencies)
+			if len(deps) > 0 {
+				generated.SetAttr("deps", slices.Sorted(maps.Keys(deps)))
+			}
+		}
+	}
+	l.clearProductionLibraryTestOnly(args.File, &res, classifierFor(args.Config), productionLibraries)
+	binaryStart := len(res.Gen)
+	l.processJavaBinary(args.File, args.Rel, allMains, allTestRelatedSrcs, mainLibraryNames, &res, cfg)
+	if len(res.Gen) > binaryStart {
+		// Classify binaries after helpers, preserving their existing BUILD order.
+		res.Gen = slices.Concat(res.Gen[:binaryPosition], res.Gen[binaryStart:], res.Gen[binaryPosition:binaryStart])
+		res.Imports = slices.Concat(res.Imports[:binaryPosition], res.Imports[binaryStart:], res.Imports[binaryPosition:binaryStart])
+	}
+
+	if aggregateAtRoot {
+		if granularity == "scc" {
+			markStaleSCCLibrariesForDeletion(args.File, &res, args.Config.RepoName, classifierFor(args.Config))
+		} else {
+			name := cfg.MapLibraryName(filepath.Base(args.Rel))
+			markStaleLibrariesForDeletion(args.File, &res, args.Config.RepoName, classifierFor(args.Config), func(r *rule.Rule) bool {
+				return r.Name() == name || (ruleIsTestOnly(r) && r.Name() == name+"-test-support")
+			})
 		}
 	}
 
@@ -551,123 +642,363 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 	return res
 }
 
-func markExistingSCCLibrariesForDeletion(file *rule.File, res *language.GenerateResult) {
+// Source libraries inherit package defaults while retaining explicit rule grants.
+func copyExistingVisibility(file *rule.File, generated *rule.Rule) {
 	if file == nil {
 		return
 	}
-
+	for _, declaration := range file.Rules {
+		if declaration.Kind() == "package" && declaration.Attr("default_visibility") != nil {
+			generated.DelAttr("visibility")
+			break
+		}
+	}
 	for _, existing := range file.Rules {
-		if existing.Kind() != "java_library" && existing.Kind() != "kt_jvm_library" {
+		if existing.Name() != generated.Name() || existing.Attr("visibility") == nil {
+			continue
+		}
+		visibility := existing.Attr("visibility")
+		if list, ok := visibility.(*bzl.ListExpr); ok {
+			copied := *list
+			// Manual grants must not look generated to Gazelle's keep-comment cleanup.
+			copied.List = slices.DeleteFunc(slices.Clone(list.List), rule.ShouldKeep)
+			visibility = &copied
+		}
+		generated.DelAttr("visibility")
+		generated.SetAttr("visibility", visibility)
+		*generated.AttrComments("visibility") = *existing.AttrComments("visibility")
+		return
+	}
+}
+
+func markStaleSCCLibrariesForDeletion(file *rule.File, res *language.GenerateResult, repoName string, kinds kindClassifier) {
+	markStaleLibrariesForDeletion(file, res, repoName, kinds, nil)
+}
+
+func markStaleLibrariesForDeletion(file *rule.File, res *language.GenerateResult, repoName string, kinds kindClassifier, managed func(*rule.Rule) bool) {
+	if file == nil {
+		return
+	}
+	generatedNames := make(map[string]bool, len(res.Gen))
+	deleted := make(map[label.Label]bool)
+	for _, generated := range res.Gen {
+		generatedNames[generated.Name()] = true
+	}
+	for _, existing := range file.Rules {
+		if managed != nil && !managed(existing) {
+			continue
+		}
+		// Empty stubs also run after resolution and would erase live dependencies.
+		if generatedNames[existing.Name()] {
+			continue
+		}
+		if existing.ShouldKeep() {
+			continue
+		}
+		if !kinds.hasRole(existing.Kind(), roleSourceLibrary) {
 			continue
 		}
 		if len(existing.AttrStrings("srcs")) == 0 {
 			continue
 		}
-		res.Empty = append(res.Empty, rule.NewRule(existing.Kind(), existing.Name()))
+		kind, err := kinds.unalias(existing.Kind())
+		if err != nil {
+			kind = existing.Kind()
+		}
+		empty := rule.NewRule(kind, existing.Name())
+		info := javaLibraryKind
+		if kinds.hasRole(kind, roleKotlin) {
+			info = kotlinLibraryKind
+		}
+		if kind != existing.Kind() {
+			// Merge aliases directly: Gazelle's empty-rule matcher only resolves one hop.
+			rule.MergeRules(empty, existing, info.MergeableAttrs, file.Path)
+			rule.MergeRules(empty, existing, info.ResolveAttrs, file.Path)
+			if existing.IsEmpty(info) {
+				existing.Delete()
+				deleted[label.New("", file.Pkg, existing.Name())] = true
+			}
+			continue
+		}
+		if libraryWillBeRemoved(empty, existing, info, file.Path) {
+			deleted[label.New("", file.Pkg, existing.Name())] = true
+		}
+		res.Empty = append(res.Empty, empty)
+	}
+	file.Sync()
+	removeDeletedBinaryRuntimeDependencies(file.Pkg, repoName, res, deleted)
+	clearProductionBinaryTestOnly(file, res, kinds)
+}
+
+func clearProductionBinaryTestOnly(file *rule.File, res *language.GenerateResult, kinds kindClassifier) {
+	production := knownProductionLibraries(file, res.Gen, kinds)
+	for _, generated := range res.Gen {
+		if generated.Kind() == "java_binary" && !ruleIsTestOnly(generated) && retainedInputsAreProduction(file, generated, production) {
+			clearExistingTestOnly(file, generated.Name())
+		}
 	}
 }
 
-// emitModuleProductionLibraries emits one production library per SCC group of the
-// module's production packages. Each group is the minimal set of source directories
-// that must compile as a single target (import cycles for any JVM language, plus Kotlin
-// internal coupling -- see the scc package); every other package is its own singleton
-// group. Imports
-// satisfied by another group are left in place for the resolver to turn into `deps`
-// pointing at that group's label, which works because each group registers the packages
-// it owns.
-func (l javaLang) emitModuleProductionLibraries(args language.GenerateArgs, cfg *javaconfig.Config, likelyLocalClassNames *sorted_set.SortedSet[string], resourcesDirectRefs []string, resourcesRuntimeDep string, res *language.GenerateResult, log zerolog.Logger) {
-	productionPackagesByDir := make(map[string]*java.Package)
-	for mRel, mJavaPkg := range l.javaPackageCache {
-		if !isUnderRel(mRel, args.Rel) || mJavaPkg.TestPackage {
+func knownProductionLibraries(file *rule.File, generated []*rule.Rule, kinds kindClassifier) map[label.Label]bool {
+	production := make(map[label.Label]bool)
+	if file == nil {
+		return production
+	}
+	for _, r := range append(append([]*rule.Rule{}, generated...), file.Rules...) {
+		if !kinds.hasRole(r.Kind(), roleJvmLibrary) {
 			continue
 		}
-		if mJavaPkg.Files == nil || mJavaPkg.Files.Len() == 0 {
+		testonly, known := ruleTestOnlyValue(r)
+		knownProduction := known && !testonly
+		key := label.New("", file.Pkg, r.Name())
+		previous, seen := production[key]
+		production[key] = knownProduction && (!seen || previous)
+	}
+	return production
+}
+
+// Retained dependencies can propagate testonly through libraries emitted later.
+// Late-resolved imports cannot establish testonly here; support must use
+// java_testonly or keep its flag.
+func (l *javaLang) clearProductionLibraryTestOnly(file *rule.File, res *language.GenerateResult, kinds kindClassifier, candidates []*rule.Rule) {
+	if file == nil {
+		return
+	}
+	production := knownProductionLibraries(file, res.Gen, kinds)
+	for _, generated := range candidates {
+		for _, existing := range file.Rules {
+			if existing.Name() == generated.Name() && canClearTestOnly(existing) {
+				production[label.New("", file.Pkg, generated.Name())] = true
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, generated := range candidates {
+			key := label.New("", file.Pkg, generated.Name())
+			if production[key] && !retainedInputsAreProduction(file, generated, production) {
+				production[key] = false
+				changed = true
+			}
+		}
+	}
+	for _, generated := range candidates {
+		key := label.New("", file.Pkg, generated.Name())
+		if !production[key] {
 			continue
 		}
-		productionPackagesByDir[mRel] = mJavaPkg
+		clearExistingTestOnly(file, generated.Name())
+		generated.DelAttr("testonly")
+		packages := generated.PrivateAttr(packagesKey).([]types.ResolvableJavaPackage)
+		for i := range packages {
+			packages[i] = *types.NewResolvableJavaPackage(packages[i].PackageName(), false, false)
+		}
+		generated.SetPrivateAttr(packagesKey, packages)
 	}
+}
 
-	graph, err := scc.New(productionPackagesByDir)
-	if err != nil {
-		log.Fatal().Err(err).Msg("could not compute module collapse")
+// Kept inputs survive the merge even when the new source plan is production-only.
+func retainedInputsAreProduction(file *rule.File, generated *rule.Rule, production map[label.Label]bool) bool {
+	if file == nil {
+		return true
 	}
+	info := kindSpecs[generated.Kind()].info
+	attrs := make(map[string]bool)
+	for _, attr := range []string{"srcs", "deps", "exports", "runtime_deps", "associates", "data", "resources", "resource_jars", "plugins", "exported_plugins"} {
+		attrs[attr] = info.MergeableAttrs[attr] || info.ResolveAttrs[attr]
+	}
+	remaining := rule.NewRule(generated.Kind(), generated.Name())
+	for _, existing := range file.Rules {
+		if existing.Name() != generated.Name() {
+			continue
+		}
+		if existing.ShouldKeep() {
+			return false
+		}
+		for attr := range attrs {
+			if value := existing.Attr(attr); value != nil {
+				remaining.SetAttr(attr, value)
+				*remaining.AttrComments(attr) = *existing.AttrComments(attr)
+			}
+		}
+	}
+	rule.MergeRules(generated, remaining, attrs, file.Path)
+	plannedSources := make(map[string]bool)
+	for _, src := range generated.AttrStrings("srcs") {
+		plannedSources[src] = true
+	}
+	for attr := range attrs {
+		if remaining.Attr(attr) == nil {
+			continue
+		}
+		list, literal := remaining.Attr(attr).(*bzl.ListExpr)
+		if !literal || len(list.List) != len(remaining.AttrStrings(attr)) {
+			return false
+		}
+		for _, value := range remaining.AttrStrings(attr) {
+			if attr == "srcs" {
+				if !plannedSources[value] {
+					return false
+				}
+			} else {
+				parsed, err := label.Parse(value)
+				if err != nil || !production[parsed.Abs("", file.Pkg)] {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
 
-	for _, group := range graph.Groups() {
-		groupFiles := sorted_set.NewSortedSet([]string{})
+// Empty stubs can retain a library through kept attributes or expressions Gazelle cannot merge.
+func libraryWillBeRemoved(empty, existing *rule.Rule, info rule.KindInfo, filename string) bool {
+	remaining := rule.NewRule(empty.Kind(), existing.Name())
+	for attr := range info.NonEmptyAttrs {
+		if value := existing.Attr(attr); value != nil {
+			remaining.SetAttr(attr, value)
+			*remaining.AttrComments(attr) = *existing.AttrComments(attr)
+		}
+	}
+	rule.MergeRules(empty, remaining, info.MergeableAttrs, filename)
+	rule.MergeRules(empty, remaining, info.ResolveAttrs, filename)
+	return remaining.IsEmpty(info)
+}
+
+func removeDeletedBinaryRuntimeDependencies(pkg, repoName string, res *language.GenerateResult, deleted map[label.Label]bool) {
+	for _, generated := range res.Gen {
+		if generated.Kind() != "java_binary" {
+			continue
+		}
+		deps := slices.DeleteFunc(slices.Clone(generated.AttrStrings("runtime_deps")), func(dep string) bool {
+			parsed, err := label.Parse(dep)
+			return err == nil && deleted[normalizeLabelPreference(parsed, repoName, label.New("", pkg, generated.Name()))]
+		})
+		replaceStringListAttr(generated, "runtime_deps", deps)
+	}
+}
+
+// emitPlannedSourceLibraries leaves compilation topology to the immutable plan.
+func (l *javaLang) emitPlannedSourceLibraries(args language.GenerateArgs, cfg *javaconfig.Config, plan compilation.CompilationPlan, names map[string]string, dependencies map[string][]string, resourcesDirectRefs []string, resourcesRuntimeDep string, res *language.GenerateResult) (map[string]string, []*rule.Rule) {
+	mainLibraryNames := make(map[string]string)
+	var productionLibraries []*rule.Rule
+	coarseFiles := []string{}
+	coarseAnnotationProcessors := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	if cfg.ModuleGranularity() != "scc" {
+		for _, unit := range plan.Units() {
+			coarseFiles = append(coarseFiles, unit.Files()...)
+			for _, facts := range unit.Facts() {
+				for _, annotation := range sourceFactAnnotations(facts).SortedSlice() {
+					coarseAnnotationProcessors.AddAll(cfg.GetAnnotationProcessorPluginClasses(annotation))
+				}
+			}
+		}
+	}
+	for _, unit := range plan.Units() {
+		name, emitted := names[unit.ID()]
+		if !emitted {
+			continue
+		}
 		imports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 		importedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 		exports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 		externalExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
-		// Own classes seed the provider registry (classExportCache/classesKey), so they
-		// are partitioned per group: each group advertises only the classes it defines,
-		// which keeps the associate lookup's single-provider invariant intact.
-		ownClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
-		annotationProcessorClasses := sorted_set.NewSortedSetFn(nil, types.ClassNameLess)
-
-		// The module root has no sources of its own, so the rule kind is determined by
-		// the group's files rather than args.RegularFiles.
-		groupLibraryKind := "java_library"
-		for _, dir := range group.Dirs {
-			pkg := productionPackagesByDir[dir]
-			addNonLocalImportsAndExports(imports, importedClasses, exports, externalExportedClasses, pkg.ImportedClasses, pkg.ImportedPackagesWithoutSpecificClasses, pkg.ExportedClasses, pkg.Name, likelyLocalClassNames)
-			for _, f := range pkg.Files.SortedSlice() {
-				if strings.HasSuffix(f, ".kt") {
-					groupLibraryKind = "kt_jvm_library"
+		ownClasses := sorted_set.NewSortedSetFn(unit.DeclaredClasses(), types.ClassNameLess)
+		annotationProcessors := coarseAnnotationProcessors.Clone()
+		for _, facts := range unit.Facts() {
+			declared := sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess)
+			addNonLocalImportsAndExports(imports, importedClasses, exports, externalExportedClasses,
+				sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
+				sorted_set.NewSortedSetFn(facts.ImportedPackages(), types.PackageNameLess),
+				sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess),
+				facts.PackageName(), declaredOuterClassNames(declared))
+			for _, filename := range facts.Files() {
+				if strings.HasSuffix(filename, ".java") {
+					file := javaFile{pathRelativeToBazelWorkspaceRoot: filename, pkg: facts.PackageName()}
+					ownClasses.Add(*file.ClassName())
 				}
-				path := filepath.Join(dir, f)
-				groupFiles.Add(path)
-				jf := javaFile{pathRelativeToBazelWorkspaceRoot: path, pkg: pkg.Name}
-				ownClasses.Add(*jf.ClassName())
 			}
-			for _, annotationClass := range pkg.AllAnnotations().SortedSlice() {
-				annotationProcessorClasses.AddAll(cfg.GetAnnotationProcessorPluginClasses(annotationClass))
+			for className := range facts.PerClassMetadata() {
+				ownClasses.Add(types.NewClassName(facts.PackageName(), strings.TrimPrefix(className, facts.PackageName().Name+".")))
 			}
+			addAnnotationProcessorClassesAndExtraImports(cfg, facts, annotationProcessors, imports, importedClasses)
 		}
-
-		// Drop imports satisfied within this group; keep imports to other groups (the
-		// resolver maps them to that group's label) and to external/Maven packages.
-		nonLocalImports := imports.Filter(func(i types.PackageName) bool {
-			return !group.Packages.Contains(i)
-		})
-		nonLocalImportedClasses := importedClasses.Filter(func(c types.ClassName) bool {
-			// Keep a class for resolution if it belongs to another group/package, OR if this
-			// group owns the package but does not itself declare the class -- a split package
-			// (e.g. notification-builder's generated Campaigns living in a hand-written
-			// package of the same name). Such a class must cross-resolve to its real
-			// provider rather than be assumed local to this group.
-			return !group.Packages.Contains(c.PackageName()) || !ownClasses.Contains(c)
-		})
-
-		// NOTE: module resources are attached to every group, bundling them into each
-		// group's jar. Revisit (e.g. a shared resources target) if duplicate resources
-		// cause runtime problems.
+		packages := sorted_set.NewSortedSetFn(unit.Packages(), types.PackageNameLess)
+		imports, importedClasses = filterImportsInModule(imports, importedClasses, packages, ownClasses)
+		exports, externalExportedClasses = filterNamespaceClassesInModule(exports, externalExportedClasses, packages, ownClasses)
+		if cfg.ModuleGranularity() != "scc" {
+			exports = exports.Filter(func(pkg types.PackageName) bool { return !packages.Contains(pkg) })
+		}
+		filesForKind := unit.Files()
+		if cfg.ModuleGranularity() != "scc" {
+			filesForKind = coarseFiles
+		}
+		kind := libraryKindForSources(filesForKind)
+		for _, main := range unit.MainClasses() {
+			mainLibraryNames[main.FullyQualifiedClassName()] = name
+		}
+		// Preserve the existing resource attachment to every aggregate library.
 		l.generateJavaLibrary(generateJavaLibraryArgs{
 			File:                    args.File,
+			Kinds:                   classifierFor(args.Config),
 			Rel:                     args.Rel,
-			LibraryKind:             groupLibraryKind,
+			LibraryKind:             kind,
 			Result:                  res,
 			Config:                  cfg,
-			Name:                    group.Name,
-			Srcs:                    groupFiles.SortedSlice(),
+			Name:                    name,
+			Srcs:                    unit.Files(),
+			SourceSet:               unit.SourceSet(),
+			SourceFacts:             unit.Facts(),
 			ResourcesDirectRefs:     resourcesDirectRefs,
 			ResourcesRuntimeDep:     resourcesRuntimeDep,
-			Packages:                group.Packages,
-			Imports:                 nonLocalImports,
-			ImportedClasses:         nonLocalImportedClasses,
+			Packages:                packages,
+			Imports:                 imports,
+			ImportedClasses:         importedClasses,
 			Exports:                 exports,
 			ExportedClasses:         ownClasses,
 			ExternalExportedClasses: externalExportedClasses,
-			AnnotationProcessors:    annotationProcessorClasses,
-			TestOnly:                cfg.TestOnly(),
+			AnnotationProcessors:    annotationProcessors,
+			TestOnly:                cfg.TestOnly() || unit.SourceSet() == supportSourceSet,
+			Dependencies:            dependencies[unit.ID()],
 		})
+		if !cfg.TestOnly() && unit.SourceSet() == productionSourceSet && cfg.ModuleGranularity() != "package" {
+			productionLibraries = append(productionLibraries, res.Gen[len(res.Gen)-1])
+		}
 	}
+	return mainLibraryNames, productionLibraries
 }
 
-func (l javaLang) collectRuntimeDeps(kind, name string, file *rule.File) *sorted_set.SortedSet[label.Label] {
+func libraryKindForSources(files []string) string {
+	for _, file := range files {
+		if strings.HasSuffix(file, ".kt") {
+			return "kt_jvm_library"
+		}
+	}
+	return "java_library"
+}
+
+func sourceFactAnnotations(facts compilation.SourceFacts) *sorted_set.SortedSet[types.ClassName] {
+	annotations := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	for _, metadata := range facts.PerClassMetadata() {
+		for _, annotation := range metadata.AnnotationClassNames() {
+			annotations.Add(annotation)
+		}
+		for _, methods := range []map[string][]types.ClassName{metadata.MethodAnnotationClassNames(), metadata.FieldAnnotationClassNames()} {
+			for _, values := range methods {
+				for _, annotation := range values {
+					annotations.Add(annotation)
+				}
+			}
+		}
+	}
+	return annotations
+}
+
+func (l *javaLang) collectRuntimeDeps(kind, name string, file *rule.File) *sorted_set.SortedSet[label.Label] {
 	return l.collectExistingLabelAttr(name, "runtime_deps", file)
 }
 
-func (l javaLang) collectExistingLabelAttr(name, attrName string, file *rule.File) *sorted_set.SortedSet[label.Label] {
+func (l *javaLang) collectExistingLabelAttr(name, attrName string, file *rule.File) *sorted_set.SortedSet[label.Label] {
 	labels := sorted_set.NewSortedSetFn([]label.Label{}, labelLess)
 	if file == nil {
 		return labels
@@ -678,24 +1009,21 @@ func (l javaLang) collectExistingLabelAttr(name, attrName string, file *rule.Fil
 			continue
 		}
 
-		// This does not support non string list values.
+		// This does not support non-string list values.
 		// Currently, that means if a target has a runtime_deps of a different
 		// kind (e.g. a select), we will remove it. Hopefully in the future we
 		// can be less destructive.
 		for _, value := range r.AttrStrings(attrName) {
 			parsedLabel, err := label.Parse(value)
 			if err != nil {
-				evt := l.logger.Fatal().
+				l.logger.Error().
 					Str("file.Pkg", file.Pkg).
-					Str("name", name)
-				if attrName == "runtime_deps" {
-					evt = evt.Str("dep", value)
-				} else {
-					evt = evt.Str("attr", attrName).Str("value", value)
-				}
-				evt.Err(err).Msg("label parse error")
-			}
-			if attrName == "runtime_deps" && isDeletedResourcesTarget(parsedLabel.Abs("", file.Pkg)) {
+					Str("name", name).
+					Str("attr", attrName).
+					Str("value", value).
+					Err(err).
+					Msg("label parse error")
+				l.hasHadErrors = true
 				continue
 			}
 			labels.Add(parsedLabel)
@@ -723,16 +1051,12 @@ func generateProtoLibraries(l *javaLang, args language.GenerateArgs, log zerolog
 	}
 	sort.Strings(protoRuleNames)
 
-	// When the proto language deletes a proto_library (because its .proto
-	// sources were removed), it reports the now-empty rule in args.OtherEmpty.
-	// We must emit matching empty java rules so that the java_proto_library,
-	// java_grpc_library, and java_library targets we previously generated for
-	// it are deleted as well, rather than being left dangling.
+	// Remove Java companions when the proto language removes their proto_library.
 	for _, r := range args.OtherEmpty {
 		if r.Kind() != "proto_library" {
 			continue
 		}
-		jplName, jglName, jlName := protoJavaRuleNames(r.Name())
+		jplName, jglName, jlName := privateproto.RuleNames(r.Name())
 		res.Empty = append(res.Empty,
 			rule.NewRule("java_proto_library", jplName),
 			rule.NewRule("java_grpc_library", jglName),
@@ -743,7 +1067,7 @@ func generateProtoLibraries(l *javaLang, args language.GenerateArgs, log zerolog
 	for _, protoRuleName := range protoRuleNames {
 		protoPackage := protoPackages[protoRuleName]
 
-		jplName, jglName, jlName := protoJavaRuleNames(protoRuleName)
+		jplName, jglName, jlName := privateproto.RuleNames(protoRuleName)
 
 		rjpl := rule.NewRule("java_proto_library", jplName)
 		rjpl.SetAttr("deps", []string{":" + protoRuleName})
@@ -771,34 +1095,24 @@ func generateProtoLibraries(l *javaLang, args language.GenerateArgs, log zerolog
 		rjl.SetPrivateAttr(packagesKey, []types.ResolvableJavaPackage{*types.NewResolvableJavaPackage(packageName, false, false)})
 
 		// Extract class names from proto files for class-level resolution.
-		// Proto compilation generates Java classes for each message, enum, service,
-		// and an outer class (named after the proto file or via java_outer_classname option).
-		var protoClasses []types.ClassName
+		// Proto compilation always generates an outer class and gRPC service stubs.
+		// With java_multiple_files it also generates top-level messages, enums, and
+		// an OrBuilder interface for each top-level message.
+		protoClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 		for _, fileInfo := range protoPackage.Files {
-			// Add the outer class name (container for all types in the proto file)
-			outerClassName := protoOuterClassName(fileInfo)
-			if outerClassName != "" {
-				protoClasses = append(protoClasses, types.NewClassName(packageName, outerClassName))
-			}
-			for _, msg := range fileInfo.Messages {
-				protoClasses = append(protoClasses, types.NewClassName(packageName, msg))
-			}
-			for _, enum := range fileInfo.Enums {
-				protoClasses = append(protoClasses, types.NewClassName(packageName, enum))
-			}
-			for _, svc := range fileInfo.Services {
-				protoClasses = append(protoClasses, types.NewClassName(packageName, svc))
-			}
+			layout := privateproto.InspectJavaLayout(fileInfo)
+			protoClasses.AddAll(privateproto.GeneratedClasses(fileInfo, layout, packageName))
 		}
-		if len(protoClasses) > 0 {
-			rjl.SetPrivateAttr(classesKey, protoClasses)
+		if protoClasses.Len() > 0 {
+			classes := protoClasses.SortedSlice()
+			rjl.SetPrivateAttr(classesKey, classes)
 			ruleLabel := label.New("", args.Rel, jlName)
 			l.classExportCache[ruleLabel.String()] = classExportInfo{
-				classes:  protoClasses,
+				classes:  classes,
 				testonly: false,
 			}
-			classNames := make([]string, 0, len(protoClasses))
-			for _, c := range protoClasses {
+			classNames := make([]string, 0, len(classes))
+			for _, c := range classes {
 				classNames = append(classNames, c.BareOuterClassName())
 			}
 			log.Debug().
@@ -815,50 +1129,9 @@ func generateProtoLibraries(l *javaLang, args language.GenerateArgs, log zerolog
 	}
 }
 
-// protoJavaRuleNames returns the names of the java_proto_library,
-// java_grpc_library, and java_library rules that this extension generates for a
-// given proto_library rule name.
-func protoJavaRuleNames(protoRuleName string) (jplName, jglName, jlName string) {
-	base := strings.TrimSuffix(protoRuleName, "_proto")
-	return base + "_java_proto", base + "_java_grpc", base + "_java_library"
-}
-
-// protoOuterClassName returns the outer class name for a proto file.
-// This is either explicitly set via java_outer_classname option, or derived from the file name.
-func protoOuterClassName(fileInfo proto.FileInfo) string {
-	// Check for explicit java_outer_classname option
-	for _, opt := range fileInfo.Options {
-		if opt.Key == "java_outer_classname" {
-			return opt.Value
-		}
-	}
-	// Default: derive from file name (e.g., "http.proto" -> "Http")
-	name := fileInfo.Name
-	if idx := strings.LastIndex(name, "/"); idx >= 0 {
-		name = name[idx+1:]
-	}
-	name = strings.TrimSuffix(name, ".proto")
-	if name == "" {
-		return ""
-	}
-	// Convert to PascalCase (capitalize first letter, handle underscores)
-	return snakeToPascalCase(name)
-}
-
-// snakeToPascalCase converts a snake_case string to PascalCase.
-func snakeToPascalCase(s string) string {
-	parts := strings.Split(s, "_")
-	for i, part := range parts {
-		if len(part) > 0 {
-			parts[i] = strings.ToUpper(part[:1]) + part[1:]
-		}
-	}
-	return strings.Join(parts, "")
-}
-
 // We exclude intra-target imports because otherwise we'd get self-dependencies come resolve time.
 // toExports is optional and may be nil. All other parameters are required and must be non-nil.
-func addNonLocalImportsAndExports(toImports *sorted_set.SortedSet[types.PackageName], toImportedClasses *sorted_set.SortedSet[types.ClassName], toExports *sorted_set.SortedSet[types.PackageName], toExportedClasses *sorted_set.SortedSet[types.ClassName], fromImportedClasses *sorted_set.SortedSet[types.ClassName], fromPackages *sorted_set.SortedSet[types.PackageName], fromExportedClasses *sorted_set.SortedSet[types.ClassName], pkg types.PackageName, localClasses *sorted_set.SortedSet[string]) {
+func addNonLocalImportsAndExports(toImports *sorted_set.SortedSet[types.PackageName], toImportedClasses *sorted_set.SortedSet[types.ClassName], toExports *sorted_set.SortedSet[types.PackageName], toExportedClasses *sorted_set.SortedSet[types.ClassName], fromImportedClasses *sorted_set.SortedSet[types.ClassName], fromPackages *sorted_set.SortedSet[types.PackageName], fromExportedClasses *sorted_set.SortedSet[types.ClassName], pkg types.PackageName, localClasses map[string]struct{}) {
 	toImports.AddAll(fromPackages)
 	addFilteringOutOwnPackage(toImports, toImportedClasses, fromImportedClasses, pkg, localClasses)
 	if toExports != nil {
@@ -866,10 +1139,80 @@ func addNonLocalImportsAndExports(toImports *sorted_set.SortedSet[types.PackageN
 	}
 }
 
-func addFilteringOutOwnPackage(to *sorted_set.SortedSet[types.PackageName], toClasses *sorted_set.SortedSet[types.ClassName], from *sorted_set.SortedSet[types.ClassName], ownPackage types.PackageName, localOuterClassNames *sorted_set.SortedSet[string]) {
+// filterImportsInModule drops package-level imports satisfied by the same
+// module, but preserves class-level imports unless the module declares them.
+// The resolver needs those remaining classes to find a different workspace
+// target that supplies an undeclared class in a split package.
+func filterImportsInModule(packages *sorted_set.SortedSet[types.PackageName], classes *sorted_set.SortedSet[types.ClassName], modulePackages *sorted_set.SortedSet[types.PackageName], declaredClasses *sorted_set.SortedSet[types.ClassName]) (*sorted_set.SortedSet[types.PackageName], *sorted_set.SortedSet[types.ClassName]) {
+	packages, classes =
+		filterNamespaceClassesInModule(packages, classes, modulePackages, declaredClasses)
+	return packages.Filter(func(p types.PackageName) bool {
+		return !modulePackages.Contains(p)
+	}), classes
+}
+
+// filterNamespaceClassesInModule removes parser-produced classes that are
+// actually owned package namespaces or locally declared classes. Declaration
+// matching keeps undeclared external split-package classes visible.
+func filterNamespaceClassesInModule(packages *sorted_set.SortedSet[types.PackageName], classes *sorted_set.SortedSet[types.ClassName], modulePackages *sorted_set.SortedSet[types.PackageName], declaredClasses *sorted_set.SortedSet[types.ClassName]) (*sorted_set.SortedSet[types.PackageName], *sorted_set.SortedSet[types.ClassName]) {
+	ownedPackageNames := make(map[string]struct{}, modulePackages.Len())
+	for _, modulePackage := range modulePackages.SortedSlice() {
+		ownedPackageNames[modulePackage.Name] = struct{}{}
+	}
+	declaredClassNames := make(map[string]struct{}, declaredClasses.Len())
+	for _, declaredClass := range declaredClasses.SortedSlice() {
+		declaredClassNames[declaredClass.FullyQualifiedClassName()] = struct{}{}
+	}
+	falseClassPackages := make(map[types.PackageName]struct{})
+	filteredClasses := classes.Filter(func(class types.ClassName) bool {
+		className := class.FullyQualifiedClassName()
+		_, owned := ownedPackageNames[className]
+		for candidate := className; !owned && candidate != ""; {
+			if _, declared := declaredClassNames[candidate]; declared {
+				owned = true
+				break
+			}
+			lastDot := strings.LastIndexByte(candidate, '.')
+			if lastDot < 0 {
+				break
+			}
+			candidate = candidate[:lastDot]
+		}
+		if owned {
+			falseClassPackages[class.PackageName()] = struct{}{}
+		}
+		return !owned
+	})
+	filteredPackages := packages.Filter(func(pkg types.PackageName) bool {
+		_, excluded := falseClassPackages[pkg]
+		return !excluded
+	})
+	return filteredPackages, filteredClasses
+}
+
+func declaredOuterClassNames(classes *sorted_set.SortedSet[types.ClassName]) map[string]struct{} {
+	names := make(map[string]struct{}, classes.Len())
+	for _, class := range classes.SortedSlice() {
+		names[class.BareOuterClassName()] = struct{}{}
+	}
+	return names
+}
+
+func addFilteringOutOwnPackage(to *sorted_set.SortedSet[types.PackageName], toClasses *sorted_set.SortedSet[types.ClassName], from *sorted_set.SortedSet[types.ClassName], ownPackage types.PackageName, localOuterClassNames map[string]struct{}) {
 	for _, fromPackage := range from.SortedSlice() {
 		if ownPackage == fromPackage.PackageName() {
-			if localOuterClassNames.Contains(fromPackage.BareOuterClassName()) {
+			if _, ok := localOuterClassNames[fromPackage.BareOuterClassName()]; ok {
+				continue
+			}
+		}
+		// A lowercase top-level Java class is parsed as another package segment.
+		// Filter it only when that exact first suffix segment is a class declared
+		// by this source set; unrelated subpackages must remain dependencies.
+		ownPackagePrefix := ownPackage.Name + "."
+		fullClassName := fromPackage.FullyQualifiedClassName()
+		if ownPackage.Name != "" && strings.HasPrefix(fullClassName, ownPackagePrefix) {
+			firstSuffixSegment := strings.SplitN(strings.TrimPrefix(fullClassName, ownPackagePrefix), ".", 2)[0]
+			if _, ok := localOuterClassNames[firstSuffixSegment]; ok {
 				continue
 			}
 		}
@@ -884,10 +1227,47 @@ func addFilteringOutOwnPackage(to *sorted_set.SortedSet[types.PackageName], toCl
 		}
 	}
 }
+func (l *javaLang) testHelperClasses(cfg *javaconfig.Config, facts compilation.SourceFacts) (*sorted_set.SortedSet[types.ClassName], error) {
+	classes := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	files := facts.Files()
+	helperFiles := []string{}
+	hasKotlin := false
+	for _, filename := range files {
+		hasKotlin = hasKotlin || strings.HasSuffix(filename, ".kt")
+		if !cfg.IsJavaTestFile(filepath.Base(filename)) {
+			helperFiles = append(helperFiles, filepath.Base(filename))
+		}
+	}
+	if len(helperFiles) == 0 {
+		return classes, nil
+	}
+	// Package facts do not distinguish declarations in test files from helper sources.
+	if hasKotlin && len(helperFiles) != len(files) {
+		pkg, err := l.parser.ParsePackage(context.Background(), &javaparser.ParsePackageRequest{
+			Rel: facts.Directory(), Files: helperFiles,
+		})
+		if err != nil {
+			return nil, err
+		}
+		facts, err = javaparser.SourceFactsFromPackage(facts.Directory(), testSourceSet, pkg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, cls := range facts.DeclaredClasses() {
+		classes.Add(cls)
+	}
+	if hasKotlin {
+		for className := range facts.PerClassMetadata() {
+			classes.Add(types.NewClassName(facts.PackageName(), strings.TrimPrefix(className, facts.PackageName().Name+".")))
+		}
+	}
+	return classes, nil
+}
 
-func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFiles *sorted_set.SortedSet[javaFile], separateTestJavaFiles map[javaFile]separateJavaTestReasons, file javaFile, perClassMetadata map[string]java.PerClassMetadata, log zerolog.Logger) {
+func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFiles *sorted_set.SortedSet[javaFile], separateTestJavaFiles map[javaFile]separateJavaTestReasons, file javaFile, perClassMetadata map[string]compilation.PerClassMetadata, log zerolog.Logger) {
 	if cfg.IsJavaTestFile(filepath.Base(file.pathRelativeToBazelWorkspaceRoot)) {
-		annotationClassNames := sorted_set.NewSortedSetFn[types.ClassName](nil, types.ClassNameLess)
+		annotationClassNames := make(map[string]struct{})
 		// We attribute annotations on inner classes as if they apply to the outer class, so we need to strip inner class names when comparing.
 		for class, metadataForClass := range perClassMetadata {
 			className, err := types.ParseClassName(class)
@@ -896,17 +1276,21 @@ func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFil
 				continue
 			}
 			if className.FullyQualifiedOuterClassName() == file.ClassName().FullyQualifiedOuterClassName() {
-				annotationClassNames.AddAll(metadataForClass.AnnotationClassNames)
-				for _, key := range metadataForClass.MethodAnnotationClassNames.Keys() {
-					annotationClassNames.AddAll(metadataForClass.MethodAnnotationClassNames.Values(key))
+				for _, annotation := range metadataForClass.AnnotationClassNames() {
+					annotationClassNames[annotation.FullyQualifiedClassName()] = struct{}{}
+				}
+				for _, annotations := range metadataForClass.MethodAnnotationClassNames() {
+					for _, annotation := range annotations {
+						annotationClassNames[annotation.FullyQualifiedClassName()] = struct{}{}
+					}
 				}
 			}
 		}
 
 		perFileAttrs := make(map[string]bzl.Expr)
 		wrapper := ""
-		for _, annotationClassName := range annotationClassNames.SortedSlice() {
-			if attrs, ok := cfg.AttributesForAnnotation(annotationClassName.FullyQualifiedClassName()); ok {
+		for _, annotationClassName := range slices.Sorted(maps.Keys(annotationClassNames)) {
+			if attrs, ok := cfg.AttributesForAnnotation(annotationClassName); ok {
 				for k, v := range attrs {
 					if old, ok := perFileAttrs[k]; ok {
 						log.Error().Str("file", file.pathRelativeToBazelWorkspaceRoot).Msgf("Saw conflicting attr overrides from annotations for attribute %v: %v and %v. Picking one at random.", k, old, v)
@@ -914,7 +1298,7 @@ func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFil
 					perFileAttrs[k] = v
 				}
 			}
-			newWrapper, ok := cfg.WrapperForAnnotation(annotationClassName.FullyQualifiedClassName())
+			newWrapper, ok := cfg.WrapperForAnnotation(annotationClassName)
 			if ok {
 				if wrapper != "" {
 					log.Error().Str("file", file.pathRelativeToBazelWorkspaceRoot).Msgf("Saw conflicting wrappers from annotations: %v and %v. Picking one at random.", wrapper, newWrapper)
@@ -934,18 +1318,112 @@ func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFil
 	}
 }
 
+func (l *javaLang) replaceTestCompilation(file *rule.File, name, kind string, replacement *rule.Rule, kinds kindClassifier) {
+	if file == nil {
+		return
+	}
+	info := l.Kinds()[kind]
+	for _, existing := range file.Rules {
+		if existing.Name() != name || !kinds.matches(existing.Kind(), kind) || existing.ShouldKeep() {
+			continue
+		}
+		if kind != "java_test_suite" && !ruleIsTestOnly(existing) {
+			continue
+		}
+		if replacement != nil && existing.Attr("tags") != nil {
+			replacement.SetAttr("tags", existing.Attr("tags"))
+			*replacement.AttrComments("tags") = *existing.AttrComments("tags")
+		}
+		// Gazelle cannot merge a replacement of a different kind with the same name.
+		empty := rule.NewRule(existing.Kind(), name)
+		rule.MergeRules(empty, existing, info.MergeableAttrs, file.Path)
+		rule.MergeRules(empty, existing, info.ResolveAttrs, file.Path)
+		if existing.IsEmpty(info) {
+			existing.Delete()
+		} else if replacement != nil {
+			// Retained inputs belong to the replacement, not a macro without srcs.
+			replacementInfo := l.Kinds()[replacement.Kind()]
+			for _, attr := range existing.AttrKeys() {
+				if attr != "name" && attr != "tags" && !replacementInfo.MergeableAttrs[attr] && !replacementInfo.ResolveAttrs[attr] {
+					existing.DelAttr(attr)
+				}
+			}
+			if mappedKind, err := kinds.mappedName(replacement.Kind()); err == nil {
+				existing.SetKind(mappedKind)
+				existing.SetName(replacement.Name())
+			}
+		}
+	}
+	file.Sync()
+}
+
+// transitionExistingLibraryKind lets Gazelle merge a library while its generated kind
+// changes within the same family: Java to Kotlin or Kotlin to Java, for both libraries
+// and source-bearing exports. Gazelle otherwise rejects a same-name/different-kind match,
+// leaves the stale parsed rule in the index, and loses the generated rule's private package
+// and class ownership metadata for the resolve phase.
+//
+// desiredKind is always an unmapped kind, because generation names the kinds it wants and
+// Gazelle applies map_kind afterwards. The kind on the existing rule comes from the BUILD
+// file, so it may already be mapped or aliased. The classifier compares both forms and
+// rewrites same-family rules to the final mapped kind so the later merge still matches.
+func transitionExistingLibraryKind(file *rule.File, name, desiredKind string, kinds kindClassifier) {
+	if file == nil {
+		return
+	}
+	for _, existing := range file.Rules {
+		if existing.Name() != name || existing.ShouldKeep() {
+			continue
+		}
+		if kinds.matches(existing.Kind(), desiredKind) {
+			// Already the kind Gazelle is about to generate.
+			return
+		}
+		sameFamily := (kinds.hasRole(desiredKind, roleSourceLibrary) && kinds.hasRole(existing.Kind(), roleSourceLibrary)) ||
+			(kinds.hasRole(desiredKind, roleExport) && kinds.hasRole(existing.Kind(), roleExport))
+		if sameFamily {
+			if mapped, err := kinds.mappedName(desiredKind); err == nil {
+				existing.SetKind(mapped)
+			}
+		}
+		return
+	}
+}
+
+func generatedLibraryKind(file *rule.File, name, desiredKind string, kinds kindClassifier) string {
+	if file == nil {
+		return desiredKind
+	}
+	exportKind := ""
+	switch desiredKind {
+	case "java_library":
+		exportKind = "java_export"
+	case "kt_jvm_library":
+		exportKind = "kt_jvm_export"
+	default:
+		return desiredKind
+	}
+	for _, existing := range file.Rules {
+		if existing.Name() == name && kinds.hasRole(existing.Kind(), roleExport) {
+			return exportKind
+		}
+	}
+	return desiredKind
+}
+
 // generateJavaLibraryArgs describes a single java_library target to generate. It groups
 // the many per-library attributes that would otherwise be positional arguments,
 // several of which share a type and so are easy to transpose by mistake.
 type generateJavaLibraryArgs struct {
 	File        *rule.File
+	Kinds       kindClassifier
 	Rel         string
 	LibraryKind string
 	Result      *language.GenerateResult
 	Config      *javaconfig.Config
 	Name        string
-	// Srcs are paths relative to the Bazel workspace root; they are trimmed to be
-	// package-relative during generation.
+	// Srcs are workspace-relative paths, projected to labels in their owning
+	// Bazel packages during generation.
 	Srcs []string
 	// ResourcesDirectRefs reference pkg_files targets as the resources attr (module mode).
 	ResourcesDirectRefs []string
@@ -962,117 +1440,85 @@ type generateJavaLibraryArgs struct {
 	ExternalExportedClasses *sorted_set.SortedSet[types.ClassName]
 	AnnotationProcessors    *sorted_set.SortedSet[types.ClassName]
 	TestOnly                bool
+	Dependencies            []string
+	SourceSet               compilation.SourceSet
+	SourceFacts             []compilation.SourceFacts
 }
 
-// sourcesetResources finds the resources of the sourceset(s) holding this package's
-// production code, or its tests when tests is true: pkg_files labels for the resources
-// attr in module mode, or a resources_lib label for runtime_deps in package mode.
-func (l javaLang) sourcesetResources(args language.GenerateArgs, cfgs javaconfig.Configs, cfg *javaconfig.Config, aggregateAtRoot, tests bool) (directRefs []string, runtimeDep string) {
-	if !cfg.GenerateResources() {
-		return nil, ""
+func (l *javaLang) obsoleteBuildFileWillBeEmpty(file *rule.File) bool {
+	// Gazelle removes unused managed loads only when it emits each BUILD file.
+	preview, err := rule.LoadData(file.Path, file.Pkg, file.Format())
+	if err != nil {
+		return false
 	}
+	merger.FixLoads(preview, l.Loads())
+	return obsoleteBuildFileIsEmpty(preview)
+}
 
-	// The sourceset root is the parent of both java and resources directories
-	// For example, if sourceset root is "src/sample", then:
-	// - Java files are in "src/sample/java/..."
-	// - Resources are in "src/sample/resources"
-	sourcesetRoots := sorted_set.NewSortedSet([]string{})
-	if !aggregateAtRoot {
-		if cfg.SourcesetRoot() != "" {
-			sourcesetRoots.Add(cfg.SourcesetRoot())
-		}
-	} else {
-		// A module root usually sits above its sourcesets (e.g. module/src/main),
-		// so collect the sourceset of every package aggregated into it.
-		for mRel, mJavaPkg := range l.javaPackageCache {
-			if mJavaPkg.TestPackage != tests || !isUnderRel(mRel, args.Rel) {
-				continue
-			}
-			if mCfg, ok := cfgs[mRel]; ok && mCfg.SourcesetRoot() != "" {
-				sourcesetRoots.Add(mCfg.SourcesetRoot())
-			}
-		}
-	}
-
-	for _, sourcesetRoot := range sourcesetRoots.SortedSlice() {
-		resourcesPath := path.Join(sourcesetRoot, "resources")
-
-		// Only resources directories with files get a pkg_files target to reference.
-		if len(collectResourceFiles(resourcesPath, "")) == 0 {
+func (l *javaLang) sourceFileLabel(pkg, src string) string {
+	for directory := path.Dir(src); directory != pkg && directory != "."; directory = path.Dir(directory) {
+		file := l.buildFiles[directory]
+		if file == nil {
 			continue
 		}
-		if aggregateAtRoot {
-			// Module mode: reference pkg_files directly as resources
-			directRefs = append(directRefs, "//"+resourcesPath+":resources")
-		} else {
-			// Package mode: reference resources_lib as runtime_deps
-			runtimeDep = "//" + resourcesPath + ":resources_lib"
+		if l.Resolver.obsoleteBuildFiles[file.Path] != nil && l.obsoleteBuildFileWillBeEmpty(file) {
+			continue
 		}
+		return label.New("", directory, strings.TrimPrefix(src, directory+"/")).String()
 	}
-	return directRefs, runtimeDep
+	return strings.TrimPrefix(src, pkg+"/")
 }
 
-// addResources attaches a sourceset's resources to r: directly as the resources attr
-// (module mode), or as a runtime_dep on the resources_lib wrapper (package mode).
-// Existing resources entries are kept, like runtime_deps, except references to resources
-// targets that Gazelle deletes.
-func (l javaLang) addResources(r *rule.Rule, file *rule.File, runtimeDeps *sorted_set.SortedSet[label.Label], directRefs []string, runtimeDep string) {
-	resources := sorted_set.NewSortedSet(directRefs)
-	if file != nil {
-		for _, existing := range file.Rules {
-			if existing.Name() != r.Name() {
-				continue
-			}
-			for _, ref := range existing.AttrStrings("resources") {
-				if parsedLabel, err := label.Parse(ref); err == nil && isDeletedResourcesTarget(parsedLabel.Abs("", file.Pkg)) {
-					continue
-				}
-				resources.Add(ref)
-			}
-			break
-		}
-	}
-	if resources.Len() > 0 {
-		r.SetAttr("resources", resources.SortedSlice())
-	}
-	if runtimeDep != "" {
-		parsedLabel, err := label.Parse(runtimeDep)
-		if err != nil {
-			l.logger.Error().Err(err).Str("label", runtimeDep).Msg("Failed to parse resources runtime dep label")
-		} else {
-			runtimeDeps.Add(parsedLabel)
-		}
-	}
-}
-
-func (l javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
+func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
+	kinds := args.Kinds
+	args.LibraryKind = generatedLibraryKind(args.File, args.Name, args.LibraryKind, kinds)
+	transitionExistingLibraryKind(args.File, args.Name, args.LibraryKind, kinds)
 	r := rule.NewRule(args.LibraryKind, args.Name)
 
 	if plugins := l.collectExistingLabelAttr(args.Name, "plugins", args.File); plugins.Len() > 0 {
 		r.SetAttr("plugins", labelsToStrings(plugins.SortedSlice()))
 	}
 
-	if args.LibraryKind == "kt_jvm_library" {
+	if kinds.hasRole(args.LibraryKind, roleKotlin) {
 		// Record this Kotlin library so the resolver can turn a depender's same-module dep
 		// on it into an `associates` (friend) edge, preserving module-wide `internal`.
-		l.kotlinLibraries[label.New("", args.Rel, args.Name).String()] = true
+		lbl := label.New("", args.Rel, args.Name)
+		l.kotlinLibraries[lbl.String()] = true
+
 	}
 
 	srcs := make([]string, 0, len(args.Srcs))
 	for _, src := range args.Srcs {
-		srcs = append(srcs, strings.TrimPrefix(filepath.ToSlash(src), filepath.ToSlash(args.Rel+"/")))
+		srcs = append(srcs, l.sourceFileLabel(args.Rel, filepath.ToSlash(src)))
 	}
 	sort.Strings(srcs)
 
+	setDirectSourceSetResources(r, args.File, args.Config, args.ResourcesDirectRefs)
+
 	// This is so we would default ALL runtime_deps to "keep" mode
 	runtimeDeps := l.collectRuntimeDeps(args.LibraryKind, args.Name, args.File)
-	l.addResources(r, args.File, runtimeDeps, args.ResourcesDirectRefs, args.ResourcesRuntimeDep)
+
+	// Package mode: add resources_lib as runtime_deps
+	if args.ResourcesRuntimeDep != "" {
+		parsedLabel, err := label.Parse(args.ResourcesRuntimeDep)
+		if err != nil {
+			l.logger.Error().Err(err).Str("label", args.ResourcesRuntimeDep).Msg("Failed to parse resources runtime dep label")
+		} else {
+			runtimeDeps.Add(parsedLabel)
+		}
+	}
 
 	if runtimeDeps.Len() > 0 {
 		r.SetAttr("runtime_deps", labelsToStrings(runtimeDeps.SortedSlice()))
 	}
 
 	r.SetAttr("srcs", srcs)
+	if len(args.Dependencies) > 0 {
+		r.SetAttr("deps", args.Dependencies)
+	}
+	if !args.TestOnly && args.Config.ModuleGranularity() != "package" {
+		args.TestOnly = libraryIsTestOnly(nil, args.File, args.Name)
+	}
 	if args.TestOnly {
 		r.SetAttr("testonly", true)
 	}
@@ -1088,11 +1534,13 @@ func (l javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	if args.ExportedClasses != nil {
 		classes := args.ExportedClasses.SortedSlice()
 		r.SetPrivateAttr(classesKey, classes)
-		// Cache the classes for class-level resolution during the resolve phase
-		ruleLabel := label.New("", args.Rel, args.Name)
-		l.classExportCache[ruleLabel.String()] = classExportInfo{
-			classes:  classes,
-			testonly: args.TestOnly,
+		if l.classExportCache != nil {
+			// Cache the classes for class-level resolution during the resolve phase
+			ruleLabel := label.New("", args.Rel, args.Name)
+			l.classExportCache[ruleLabel.String()] = classExportInfo{
+				classes:  classes,
+				testonly: args.TestOnly,
+			}
 		}
 	}
 	args.Result.Gen = append(args.Result.Gen, r)
@@ -1100,7 +1548,7 @@ func (l javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	// ExportedClassNames additionally carries external classes named in this rule's
 	// public API (e.g. extension-function signatures) so the exports attr can be
 	// resolved at class granularity for split Maven packages. These are deliberately
-	// NOT in classExportCache/classesKey above: this rule does not define them, so it
+	// NOT in classesKey above: this rule does not define them, so it
 	// must not advertise itself as their provider.
 	exportedClassNames := args.ExportedClasses
 	if args.ExternalExportedClasses != nil && args.ExternalExportedClasses.Len() > 0 {
@@ -1122,34 +1570,118 @@ func (l javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	}
 	args.Result.Imports = append(args.Result.Imports, resolveInput)
 
-	if args.Config.ResolveToJavaExports() {
+	if l.javaExportIndex != nil && args.Config.ResolveToJavaExports() {
 		l.javaExportIndex.RecordRuleWithResolveInput(args.File, r, resolveInput)
 	}
 }
 
-func (l javaLang) processJavaBinary(file *rule.File, rel string, allMains *sorted_set.SortedSet[types.ClassName], testHelperJavaFiles *sorted_set.SortedSet[javaFile], helperOnly bool, res *language.GenerateResult, cfg *javaconfig.Config) {
-	var testHelperJavaClasses *sorted_set.SortedSet[types.ClassName]
-	for _, m := range allMains.SortedSlice() {
-		// Lazily populate because java_binaries are pretty rare
-		if testHelperJavaClasses == nil {
-			testHelperJavaClasses = sorted_set.NewSortedSetFn[types.ClassName]([]types.ClassName{}, types.ClassNameLess)
-			for _, testHelperJavaFile := range testHelperJavaFiles.SortedSlice() {
-				testHelperJavaClasses.Add(*testHelperJavaFile.ClassName())
-			}
+func clearExistingTestOnly(file *rule.File, name string) {
+	if file == nil {
+		return
+	}
+	for _, existing := range file.Rules {
+		if existing.Name() == name && canClearTestOnly(existing) {
+			existing.DelAttr("testonly")
 		}
-		isTestOnly := false
-		libName := cfg.MapLibraryName(filepath.Base(rel))
-		if testHelperJavaClasses.Contains(m) {
-			isTestOnly = true
-			if !helperOnly {
-				libName = testHelperLibname(libName)
-			}
-		}
-		l.generateJavaBinary(file, m, libName, isTestOnly, res)
 	}
 }
 
-func (l javaLang) generateJavaBinary(file *rule.File, m types.ClassName, libName string, testonly bool, res *language.GenerateResult) {
+func canClearTestOnly(r *rule.Rule) bool {
+	if _, known := ruleTestOnlyValue(r); !known || r.ShouldKeep() {
+		return false
+	}
+	if r.Attr("testonly") == nil {
+		return true
+	}
+	attribute := &bzl.AssignExpr{Comments: *r.AttrComments("testonly")}
+	return !rule.ShouldKeep(attribute) && !rule.ShouldKeep(r.Attr("testonly"))
+}
+
+func javaFileClassNames(file javaFile) []types.ClassName {
+	class := *file.ClassName()
+	classes := []types.ClassName{class}
+	if strings.HasSuffix(file.pathRelativeToBazelWorkspaceRoot, ".kt") {
+		classes = append(classes, types.NewClassName(file.pkg, class.BareOuterClassName()+"Kt"))
+	}
+	return classes
+}
+
+func indexJavaFileClasses(javaFiles *sorted_set.SortedSet[javaFile]) map[string]struct{} {
+	classes := make(map[string]struct{})
+	if javaFiles == nil {
+		return classes
+	}
+	for _, file := range javaFiles.SortedSlice() {
+		for _, class := range javaFileClassNames(file) {
+			classes[class.FullyQualifiedClassName()] = struct{}{}
+		}
+	}
+	return classes
+}
+
+// javaFileClassesOwnMain reports whether main is compiled from one of the indexed
+// source files. Parser mains are package-relative strings passed to NewClassName,
+// so a nested main may be stored as the apparent outer name "Outer.Inner" rather
+// than ClassName.innerClassNames. Walk dotted prefixes down to the source owner
+// instead of relying on FullyQualifiedOuterClassName to normalize that shape.
+func javaFileClassesOwnMain(classes map[string]struct{}, main types.ClassName) bool {
+	candidate := main.FullyQualifiedClassName()
+	packageName := main.PackageName().Name
+	for {
+		if _, ok := classes[candidate]; ok {
+			return true
+		}
+		lastDot := strings.LastIndex(candidate, ".")
+		if lastDot < 0 || (packageName != "" && lastDot <= len(packageName)) {
+			return false
+		}
+		candidate = candidate[:lastDot]
+	}
+}
+
+func (l *javaLang) processJavaBinary(file *rule.File, rel string, allMains *sorted_set.SortedSet[types.ClassName], testOwnedJavaFiles *sorted_set.SortedSet[javaFile], mainLibraryNames map[string]string, res *language.GenerateResult, cfg *javaconfig.Config) {
+	defaultLibraryName := cfg.MapLibraryName(filepath.Base(rel))
+	var testOwnedJavaClasses map[string]struct{}
+	for _, m := range allMains.SortedSlice() {
+		// Lazily populate because java_binaries are pretty rare
+		if testOwnedJavaClasses == nil {
+			testOwnedJavaClasses = indexJavaFileClasses(testOwnedJavaFiles)
+		}
+		if javaFileClassesOwnMain(testOwnedJavaClasses, m) {
+			// Gazelle only removes an obsolete existing rule when the generator emits
+			// an Empty stub. Match the default generated name so custom-named,
+			// intentionally hand-owned binaries for the same main remain untouched.
+			res.Empty = append(res.Empty, rule.NewRule("java_binary", m.BareOuterClassName()))
+			continue
+		}
+		if !cfg.GenerateBinary() {
+			continue
+		}
+		libraryName := defaultLibraryName
+		if owner, ok := mainLibraryNames[m.FullyQualifiedClassName()]; ok {
+			libraryName = owner
+		}
+		testonly := libraryIsTestOnly(res.Gen, file, libraryName)
+		l.generateJavaBinary(file, m, libraryName, defaultLibraryName, testonly, res)
+	}
+}
+
+func libraryIsTestOnly(generated []*rule.Rule, file *rule.File, name string) bool {
+	var existing []*rule.Rule
+	if file != nil {
+		existing = file.Rules
+	}
+	for _, rules := range [][]*rule.Rule{generated, existing} {
+		for _, r := range rules {
+			if r.Name() == name && ruleIsTestOnly(r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (l *javaLang) generateJavaBinary(file *rule.File, m types.ClassName, libName, defaultLibName string, testonly bool, res *language.GenerateResult) {
 	const ruleKind = "java_binary"
 	name := m.BareOuterClassName()
 	r := rule.NewRule("java_binary", name) // FIXME check collision on name
@@ -1160,6 +1692,13 @@ func (l javaLang) generateJavaBinary(file *rule.File, m types.ClassName, libName
 	}
 
 	runtimeDeps := l.collectRuntimeDeps(ruleKind, name, file)
+	if libName != defaultLibName {
+		// A previous run may have generated the coarse default before SCC ownership was
+		// available. Remove only that relative label; preserve every reviewed runtime dep.
+		runtimeDeps = runtimeDeps.Filter(func(dep label.Label) bool {
+			return !dep.Relative || dep.Name != defaultLibName
+		})
+	}
 	runtimeDeps.Add(label.Label{Name: libName, Relative: true})
 	r.SetAttr("runtime_deps", labelsToStrings(runtimeDeps.SortedSlice()))
 	r.SetAttr("visibility", []string{"//visibility:public"})
@@ -1169,15 +1708,10 @@ func (l javaLang) generateJavaBinary(file *rule.File, m types.ClassName, libName
 	})
 }
 
-func (l javaLang) generateJavaTest(file *rule.File, pathToPackageRelativeToBazelWorkspace string, mavenRepositoryName string, f javaFile, includePackageInName bool, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], depOnTestHelpers *string, resourcesDirectRefs []string, resourcesRuntimeDep string, wrapper string, extraAttributes map[string]bzl.Expr, res *language.GenerateResult) {
+func (l *javaLang) generateJavaTest(file *rule.File, pathToPackageRelativeToBazelWorkspace string, mavenRepositoryName string, f javaFile, includePackageInName bool, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], depOnTestHelpers *string, wrapper string, extraAttributes map[string]bzl.Expr, res *language.GenerateResult) {
 	className := f.ClassName()
 	fullyQualifiedTestClass := className.FullyQualifiedClassName()
-	var testName string
-	if includePackageInName {
-		testName = strings.ReplaceAll(fullyQualifiedTestClass, ".", "_")
-	} else {
-		testName = className.BareOuterClassName()
-	}
+	testName := javaTestTargetName(f, includePackageInName)
 
 	javaRuleKind := "java_test"
 	if importsJunit5(imports) {
@@ -1214,11 +1748,11 @@ func (l javaLang) generateJavaTest(file *rule.File, pathToPackageRelativeToBazel
 		r.SetAttr("deps", []string{*depOnTestHelpers})
 	}
 
-	l.addResources(r, file, runtimeDeps, resourcesDirectRefs, resourcesRuntimeDep)
 	if runtimeDeps.Len() != 0 {
 		r.SetAttr("runtime_deps", labelsToStrings(runtimeDeps.SortedSlice()))
 	}
 
+	r.SetPrivateAttr("java_test_attributes", extraAttributes)
 	for k, v := range extraAttributes {
 		r.SetAttr(k, v)
 	}
@@ -1259,7 +1793,7 @@ var junit5RuntimeDeps = []string{
 	"org.junit.platform:junit-platform-reporting",
 }
 
-func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []string, packageNames *sorted_set.SortedSet[types.PackageName], mavenRepositoryName string, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], customTestSuffixes []string, hasHelpers bool, resourcesDirectRefs []string, resourcesRuntimeDep string, res *language.GenerateResult) {
+func (l *javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []string, packageNames *sorted_set.SortedSet[types.PackageName], mavenRepositoryName string, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], customTestSuffixes []string, hasHelpers bool, res *language.GenerateResult) {
 	const ruleKind = "java_test_suite"
 	r := rule.NewRule(ruleKind, name)
 	if plugins := l.collectExistingLabelAttr(name, "plugins", file); plugins.Len() > 0 {
@@ -1267,6 +1801,7 @@ func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []str
 	}
 	r.SetAttr("srcs", srcs)
 	resolvablePackages := make([]types.ResolvableJavaPackage, 0, packageNames.Len())
+	r.SetPrivateAttr(testPackagesKey, packageNames.SortedSlice())
 	if hasHelpers {
 		for _, packageName := range packageNames.SortedSlice() {
 			resolvablePackages = append(resolvablePackages, *types.NewResolvableJavaPackage(packageName, true, true))
@@ -1289,7 +1824,6 @@ func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []str
 	// but we don't currently wire up the resolver to do this.
 	// We probably should.
 	// In the mean time, hard-code some labels.
-	l.addResources(r, file, runtimeDeps, resourcesDirectRefs, resourcesRuntimeDep)
 	if runtimeDeps.Len() > 0 {
 		r.SetAttr("runtime_deps", labelsToStrings(runtimeDeps.SortedSlice()))
 	}
@@ -1310,49 +1844,320 @@ func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []str
 	res.Imports = append(res.Imports, resolveInput)
 }
 
-// collectResourceFiles returns the resource files beneath the resources directory root,
-// relative to it, as listed by the walk: files hidden by `# gazelle:exclude` or
-// .bazelignore are left out. sub is the subdirectory of root being collected.
-func collectResourceFiles(root, sub string) []string {
-	info, err := walk.GetDirInfo(path.Join(root, sub))
+func walkDirInfo(rel string) (walk.DirInfo, bool, error) {
+	var (
+		info walk.DirInfo
+		err  error
+		ok   = true
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ok = false
+			}
+		}()
+		info, err = walk.GetDirInfo(rel)
+	}()
+	return info, ok, err
+}
+
+// collectWalkResourceFiles returns resource files beneath root relative to root,
+// using Gazelle's walk cache so `# gazelle:exclude` and `.bazelignore` apply
+// recursively (including with `-r=false`) while stopping at nested BUILD boundaries.
+// The second return value is false when the walk cache is not active (e.g. unit tests).
+func collectWalkResourceFiles(root, sub string) ([]string, bool) {
+	rel := root
+	if sub != "" {
+		rel = path.Join(root, sub)
+	}
+	info, ok, err := walkDirInfo(rel)
+	if !ok {
+		return nil, false
+	}
 	if err != nil {
-		return nil
+		return nil, true
+	}
+	if sub != "" && info.File != nil {
+		return nil, true
 	}
 	var files []string
 	for _, f := range info.RegularFiles {
-		if f != "BUILD" && f != "BUILD.bazel" && filepath.Ext(f) != ".java" {
+		if f == "BUILD" || f == "BUILD.bazel" || isJvmSourceFile(f) {
+			continue
+		}
+		if sub != "" {
 			files = append(files, path.Join(sub, f))
+		} else {
+			files = append(files, f)
 		}
 	}
 	for _, d := range info.Subdirs {
-		files = append(files, collectResourceFiles(root, path.Join(sub, d))...)
-	}
-	return files
-}
-
-// isDeletedResourcesTarget reports whether lbl is a pkg_files or resources_lib target that
-// Gazelle deletes because its resources directory has no files.
-func isDeletedResourcesTarget(lbl label.Label) bool {
-	return lbl.Repo == "" && path.Base(lbl.Pkg) == "resources" &&
-		(lbl.Name == "resources" || lbl.Name == "resources_lib") &&
-		len(collectResourceFiles(lbl.Pkg, "")) == 0
-}
-
-// isUnderRel reports whether the slash-separated rel is root or a directory beneath it.
-// A plain prefix check would let module "api" claim the sibling "api-client".
-func isUnderRel(rel, root string) bool {
-	return root == "" || rel == root || strings.HasPrefix(rel, root+"/")
-}
-
-func filterStrSlice(elts []string, f func(string) bool) []string {
-	var out []string
-	for _, elt := range elts {
-		if !f(elt) {
+		if d == "BUILD" || d == "BUILD.bazel" {
 			continue
 		}
-		out = append(out, elt)
+		nextSub := d
+		if sub != "" {
+			nextSub = path.Join(sub, d)
+		}
+		subFiles, _ := collectWalkResourceFiles(root, nextSub)
+		files = append(files, subFiles...)
 	}
-	return out
+	return files, true
+}
+
+func hasOwnedResourceFiles(repoRoot, resourcesPath string) (bool, error) {
+	if files, usedWalk := collectWalkResourceFiles(resourcesPath, ""); usedWalk {
+		return len(files) > 0, nil
+	}
+	return compilation.HasOwnedResourceFiles(repoRoot, resourcesPath)
+}
+
+func (l *javaLang) sourceSetResources(args language.GenerateArgs, cfgs javaconfig.Configs, cfg *javaconfig.Config, aggregateAtRoot, tests bool) (directRefs []string, runtimeDep string, err error) {
+	if !cfg.GenerateResources() {
+		return nil, "", nil
+	}
+	sourcesetRoots := sorted_set.NewSortedSet([]string{})
+	if !aggregateAtRoot {
+		if cfg.SourcesetRoot() != "" {
+			sourcesetRoots.Add(cfg.SourcesetRoot())
+		}
+	} else {
+		for directory, facts := range l.sourceFacts {
+			if (facts.SourceSet() == testSourceSet) != tests {
+				continue
+			}
+			if !isOwnedByModuleRoot(cfgs, directory, args.Rel) {
+				continue
+			}
+			if mCfg := cfgs[directory]; mCfg != nil && mCfg.SourcesetRoot() != "" {
+				sourcesetRoots.Add(mCfg.SourcesetRoot())
+			}
+		}
+		if sourcesetRoots.Len() == 0 && cfg.SourcesetRoot() != "" {
+			sourcesetRoots.Add(cfg.SourcesetRoot())
+		}
+	}
+
+	for _, sourcesetRoot := range sourcesetRoots.SortedSlice() {
+		resourcesPath := path.Join(sourcesetRoot, "resources")
+		// Nested BUILD boundaries own their files, so they cannot populate this target.
+		owned, err := hasOwnedResourceFiles(args.Config.RepoRoot, resourcesPath)
+		if err != nil {
+			return nil, "", err
+		}
+		if !owned {
+			continue
+		}
+		if !aggregateAtRoot {
+			runtimeDep = "//" + resourcesPath + ":resources_lib"
+		} else {
+			directRefs = append(directRefs, label.New("", resourcesPath, "resources").String())
+		}
+	}
+	return directRefs, runtimeDep, nil
+}
+
+// isDeletedResourcesTarget reports whether lbl is a conventional pkg_files or resources_lib
+// target whose resources directory has no owned files.
+func isDeletedResourcesTarget(repoRoot string, lbl label.Label, target string) bool {
+	if repoRoot == "" || lbl.Repo != "" || path.Base(lbl.Pkg) != "resources" || lbl.Name != target {
+		return false
+	}
+	owned, err := hasOwnedResourceFiles(repoRoot, lbl.Pkg)
+	return err == nil && !owned
+}
+
+// Recognise the conventional inferred labels before collecting retained inputs.
+// Editing the parsed rule also removes stale attributes during Gazelle's merge.
+func removeStaleSourceSetResources(repoRoot string, file *rule.File, cfg *javaconfig.Config, kinds kindClassifier, prodDirectRefs []string, prodRuntimeDep string, testDirectRefs []string, testRuntimeDep string) {
+	if file == nil {
+		return
+	}
+	resourcesPath := ""
+	if cfg.SourcesetRoot() != "" {
+		resourcesPath = path.Join(cfg.SourcesetRoot(), "resources")
+	}
+	parseActiveSet := func(refs []string) map[label.Label]bool {
+		set := make(map[label.Label]bool, len(refs))
+		for _, ref := range refs {
+			if parsed, err := label.Parse(ref); err == nil {
+				set[parsed.Abs("", file.Pkg)] = true
+			}
+		}
+		return set
+	}
+	prodActiveDirect := parseActiveSet(prodDirectRefs)
+	testActiveDirect := parseActiveSet(testDirectRefs)
+	for _, r := range file.Rules {
+		// Only source libraries and tests receive inferred resource references.
+		isTest := kinds.isTestRule(cfg, r.Kind())
+		if !kinds.hasRole(r.Kind(), roleSourceLibrary|roleExport) && !isTest {
+			continue
+		}
+		activeDirect := prodActiveDirect
+		activeRuntimeDep := prodRuntimeDep
+		if isTest {
+			activeDirect = testActiveDirect
+			activeRuntimeDep = testRuntimeDep
+		}
+		for attr, target := range map[string]string{"resources": "resources", "runtime_deps": "resources_lib"} {
+			if r.Attr(attr) == nil {
+				continue
+			}
+			assignment := &bzl.AssignExpr{Comments: *r.AttrComments(attr)}
+			list, ok := r.Attr(attr).(*bzl.ListExpr)
+			if !ok || r.ShouldKeep() || rule.ShouldKeep(assignment) || rule.ShouldKeep(list) {
+				continue
+			}
+			removed := false
+			list.List = slices.DeleteFunc(list.List, func(entry bzl.Expr) bool {
+				value, ok := entry.(*bzl.StringExpr)
+				if !ok || rule.ShouldKeep(value) {
+					return false
+				}
+				dependency, err := label.Parse(value.Value)
+				if err != nil {
+					return false
+				}
+				abs := dependency.Abs("", file.Pkg)
+				if attr == "resources" {
+					if activeDirect[abs] {
+						return false
+					}
+				} else if activeRuntimeDep != "" {
+					if parsed, err := label.Parse(activeRuntimeDep); err == nil && parsed.Abs("", file.Pkg) == abs {
+						return false
+					}
+				}
+				matchesConfigured := resourcesPath != "" && abs == label.New("", resourcesPath, target)
+				matchesDeleted := isDeletedResourcesTarget(repoRoot, abs, target)
+				matches := matchesConfigured || matchesDeleted
+				removed = removed || matches
+				return matches
+			})
+			if removed {
+				r.DelAttr(attr)
+				if len(list.List) > 0 {
+					r.SetAttr(attr, list)
+					*r.AttrComments(attr) = assignment.Comments
+				}
+				if attr == "resources" && len(list.List) == 0 && hasInferredResourcePrefix(r, cfg) {
+					prefix := &bzl.AssignExpr{Comments: *r.AttrComments("resource_strip_prefix")}
+					if !rule.ShouldKeep(prefix) && !rule.ShouldKeep(r.Attr("resource_strip_prefix")) {
+						r.DelAttr("resource_strip_prefix")
+					}
+				}
+			}
+		}
+	}
+}
+
+func setDirectSourceSetResources(r *rule.Rule, file *rule.File, cfg *javaconfig.Config, directRefs []string) {
+	explicitOverride := r.Attr("resources") != nil
+	if len(directRefs) == 0 && !explicitOverride {
+		return
+	}
+	pkg := ""
+	if file != nil {
+		pkg = file.Pkg
+		for _, existing := range file.Rules {
+			if existing.Name() != r.Name() {
+				continue
+			}
+			for _, attr := range []string{"resources", "resource_strip_prefix"} {
+				if explicitOverride && attr == "resource_strip_prefix" && hasInferredResourcePrefix(existing, cfg) {
+					continue
+				}
+				if value := existing.Attr(attr); value != nil && r.Attr(attr) == nil {
+					r.SetAttr(attr, value)
+					*r.AttrComments(attr) = *existing.AttrComments(attr)
+				}
+			}
+		}
+	}
+	if len(directRefs) > 0 && !explicitOverride {
+		resourceLabels := make(map[label.Label]bool, len(directRefs))
+		normalized := make([]string, 0, len(directRefs))
+		for _, directRef := range directRefs {
+			resourceLabel, err := label.Parse(directRef)
+			if err != nil {
+				panic(err)
+			}
+			resourceLabels[resourceLabel.Abs("", pkg)] = true
+			normalized = append(normalized, resourceLabel.String())
+		}
+		sort.Strings(normalized)
+		managed := r.Attr("resources") == nil
+		if list, ok := r.Attr("resources").(*bzl.ListExpr); ok && len(list.List) > 0 {
+			managed = true
+			for _, entry := range list.List {
+				value, ok := entry.(*bzl.StringExpr)
+				if !ok {
+					managed = false
+					break
+				}
+				dependency, err := label.Parse(value.Value)
+				if err != nil || !resourceLabels[dependency.Abs("", pkg)] {
+					managed = false
+					break
+				}
+			}
+		}
+		// Explicit resources own their expressions and path-stripping behaviour.
+		if !managed {
+			return
+		}
+		r.SetAttr("resources", normalized)
+		if r.Attr("resource_strip_prefix") == nil && cfg.StripResourcesPrefix() != "" {
+			r.SetAttr("resource_strip_prefix", cfg.StripResourcesPrefix())
+		}
+	}
+	if file != nil {
+		for _, existing := range file.Rules {
+			if existing.Name() != r.Name() || existing.ShouldKeep() {
+				continue
+			}
+			// Merge a scratch rule to preserve unrelated attributes and private metadata.
+			attrs := map[string]bool{"resources": true, "resource_strip_prefix": true}
+			merged := rule.NewRule(existing.Kind(), existing.Name())
+			for attr := range attrs {
+				if value := existing.Attr(attr); value != nil {
+					merged.SetAttr(attr, value)
+					*merged.AttrComments(attr) = *existing.AttrComments(attr)
+				}
+			}
+			rule.MergeRules(r, merged, attrs, file.Path)
+			for attr := range attrs {
+				existing.DelAttr(attr)
+				if value := merged.Attr(attr); value != nil {
+					existing.SetAttr(attr, value)
+					*existing.AttrComments(attr) = *merged.AttrComments(attr)
+				}
+			}
+		}
+	}
+}
+
+func hasInferredResourcePrefix(r *rule.Rule, cfg *javaconfig.Config) bool {
+	prefix, ok := r.Attr("resource_strip_prefix").(*bzl.StringExpr)
+	return ok && cfg.StripResourcesPrefix() != "" && prefix.Value == cfg.StripResourcesPrefix()
+}
+
+func hasUnmanagedResourceTarget(file *rule.File) bool {
+	if file != nil {
+		for _, r := range file.Rules {
+			// Handwritten resources can remain valid without local files.
+			if r.Name() == "resources" && r.Kind() != "pkg_files" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isJvmSourceFile(name string) bool {
+	ext := filepath.Ext(name)
+	return ext == ".java" || ext == ".kt"
 }
 
 func labelsToStrings(labels []label.Label) []string {
@@ -1363,22 +2168,57 @@ func labelsToStrings(labels []label.Label) []string {
 	return out
 }
 
-// allJavaSources reports whether every file is a .java file. Kotlin test sources are not
-// recognized as tests by IsJavaTestFile, so they land in the helper set and still need
-// java_test_suite.
-func allJavaSources(files *sorted_set.SortedSet[javaFile]) bool {
-	for _, f := range files.SortedSlice() {
-		if filepath.Ext(f.pathRelativeToBazelWorkspaceRoot) != ".java" {
-			return false
-		}
-	}
-	return true
-}
-
 func testHelperLibname(targetName string) string {
 	return targetName + "-test-lib"
 }
 
-func ptr[T any](v T) *T {
-	return &v
+const testHelperAliasDeprecation = "This test helper alias is deprecated; use %s instead."
+
+// Only remove our compatibility alias: a suite may now emit the same label.
+func removeTestHelperAliases(file *rule.File) {
+	if file == nil {
+		return
+	}
+	for _, existing := range file.Rules {
+		if existing.Kind() == "alias" && strings.HasSuffix(existing.Name(), "-test-lib") && !existing.ShouldKeep() && ruleIsTestOnly(existing) &&
+			existing.AttrString("deprecation") == fmt.Sprintf(testHelperAliasDeprecation, existing.AttrString("actual")) {
+			existing.Delete()
+		}
+	}
+	file.Sync()
+}
+
+func javaTestTargetName(f javaFile, includePackageInName bool) string {
+	className := f.ClassName()
+	if includePackageInName {
+		return strings.ReplaceAll(className.FullyQualifiedClassName(), ".", "_")
+	}
+	return className.BareOuterClassName()
+}
+
+func testTargetNameFromSource(src string) string {
+	extension := filepath.Ext(src)
+	return strings.TrimSuffix(src, extension)
+}
+
+func collisionFreeTestSuiteName(cfg *javaconfig.Config, dirname string, aggregateAtRoot bool, concreteTestTargetNames map[string]struct{}) string {
+	suiteName := cfg.MapTestSuiteName(dirname, aggregateAtRoot)
+	if _, collides := concreteTestTargetNames[suiteName]; !collides {
+		return suiteName
+	}
+
+	// Reuse module mode's default "{dirname}-tests" disambiguation. A custom
+	// convention can still map both modes to the colliding name, so fall back to
+	// that spelling explicitly and keep extending it only in the pathological
+	// case where a test source already owns the fallback target too.
+	suiteName = cfg.MapTestSuiteName(dirname, true)
+	if suiteName == cfg.MapTestSuiteName(dirname, aggregateAtRoot) {
+		suiteName = dirname + "-tests"
+	}
+	for {
+		if _, collides := concreteTestTargetNames[suiteName]; !collides {
+			return suiteName
+		}
+		suiteName += "-tests"
+	}
 }

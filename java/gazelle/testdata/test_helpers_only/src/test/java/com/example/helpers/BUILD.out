@@ -6,3 +6,11 @@ java_library(
     srcs = ["Helper.java"],
     visibility = ["//:__subpackages__"],
 )
+
+alias(
+    name = "helpers-test-lib",
+    testonly = True,
+    actual = ":helpers",
+    deprecation = "This test helper alias is deprecated; use :helpers instead.",
+    visibility = ["//:__subpackages__"],
+)

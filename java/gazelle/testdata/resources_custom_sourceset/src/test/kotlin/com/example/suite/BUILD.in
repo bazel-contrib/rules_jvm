@@ -1,0 +1,6 @@
+load("@example//jvm:custom_test_suite.bzl", "custom_test_suite")
+
+custom_test_suite(
+    name = "suite",
+    runtime_deps = ["//runtime:manual"],
+)

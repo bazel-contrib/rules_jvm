@@ -2,10 +2,11 @@ package gazelle
 
 import (
 	"context"
+	"maps"
 	"os"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java_export_index"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/logconfig"
@@ -14,7 +15,7 @@ import (
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
 	"github.com/bazelbuild/bazel-gazelle/language"
-	"github.com/bazelbuild/bazel-gazelle/resolve"
+	"github.com/bazelbuild/bazel-gazelle/merger"
 	"github.com/bazelbuild/bazel-gazelle/rule"
 	bzl "github.com/bazelbuild/buildtools/build"
 	"github.com/rs/zerolog"
@@ -22,18 +23,20 @@ import (
 
 // javaLang is a language.Language implementation for Java.
 type javaLang struct {
-	config.Configurer
+	*Configurer
 	language.BaseLifecycleManager
-	resolve.Resolver
+	*Resolver
 
 	parser        *javaparser.Runner
 	logger        zerolog.Logger
 	javaLogLevel  string
 	mavenResolver maven.Resolver
 
-	// javaPackageCache is used for module granularity support
-	// Key is the path to the java package from the Bazel workspace root.
-	javaPackageCache map[string]*java.Package
+	// Gazelle visits children before aggregate roots, which select their own facts.
+	sourceFacts map[string]compilation.SourceFacts
+
+	// BUILD files retain package boundaries even when their JVM libraries move.
+	buildFiles map[string]*rule.File
 
 	// javaExportIndex holds information about java_export targets and which symbols they make available.
 	javaExportIndex *java_export_index.JavaExportIndex
@@ -53,12 +56,24 @@ type javaLang struct {
 	// this is used to return != 0 when some errors during the generation were
 	// raised that will create invalid build files.
 	hasHadErrors bool
+
+	// fatalHook overrides fatal exit in tests without relying on zerolog globals.
+	fatalHook func()
 }
 
 // classExportInfo holds the exported classes and testonly status for a rule.
 type classExportInfo struct {
 	classes  []types.ClassName
 	testonly bool
+}
+
+func (l *javaLang) fatalMsg(msg string) {
+	if l.fatalHook != nil {
+		l.logger.Error().Msg(msg)
+		l.fatalHook()
+		return
+	}
+	l.logger.Fatal().Msg(msg)
 }
 
 func NewLanguage() language.Language {
@@ -86,7 +101,8 @@ func NewLanguage() language.Language {
 	l := javaLang{
 		logger:           logger,
 		javaLogLevel:     javaLevel,
-		javaPackageCache: make(map[string]*java.Package),
+		sourceFacts:      make(map[string]compilation.SourceFacts),
+		buildFiles:       make(map[string]*rule.File),
 		javaExportIndex:  java_export_index.NewJavaExportIndex(languageName, logger),
 		classExportCache: make(map[string]classExportInfo),
 		kotlinLibraries:  make(map[string]bool),
@@ -102,113 +118,107 @@ func NewLanguage() language.Language {
 	return &l
 }
 
-var kindWithRuntimeDeps = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps": true,
-		"srcs": true,
-	},
-	MergeableAttrs: map[string]bool{"srcs": true},
-	ResolveAttrs: map[string]bool{
-		"deps":         true,
-		"plugins":      true,
-		"runtime_deps": true,
-	},
+// kindAttrs lists what a JVM kind manages beyond the attributes every kind shares.
+type kindAttrs struct{ nonEmpty, mergeable, resolve []string }
+
+// jvmKindInfo gives every JVM kind the same baseline, so an attribute such as plugins
+// can't be managed for some kinds and silently preserved as stale on others.
+func jvmKindInfo(extra kindAttrs) rule.KindInfo {
+	return rule.KindInfo{
+		NonEmptyAttrs:  attrSet(extra.nonEmpty, "deps", "srcs"),
+		MergeableAttrs: attrSet(extra.mergeable, "srcs"),
+		ResolveAttrs:   attrSet(extra.resolve, "deps", "plugins"),
+	}
 }
 
-// javaTestKind is kindWithRuntimeDeps plus a merged resources attr, which Gazelle sets on
-// tests from their sourceset.
-var javaTestKind = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps": true,
-		"srcs": true,
-	},
-	MergeableAttrs: map[string]bool{"srcs": true, "resources": true},
-	ResolveAttrs: map[string]bool{
-		"deps":         true,
-		"plugins":      true,
-		"runtime_deps": true,
-	},
-}
-var kindWithoutRuntimeDeps = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps": true,
-		"srcs": true,
-	},
-	MergeableAttrs: map[string]bool{"srcs": true},
-	ResolveAttrs: map[string]bool{
-		"deps":    true,
-		"plugins": true,
-	},
+func attrSet(extra []string, shared ...string) map[string]bool {
+	attrs := make(map[string]bool)
+	for _, group := range [][]string{extra, shared} {
+		for _, attr := range group {
+			attrs[attr] = true
+		}
+	}
+	return attrs
 }
 
-var javaLibraryKind = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps":    true,
-		"exports": true,
-		"srcs":    true,
-	},
-	MergeableAttrs: map[string]bool{"srcs": true, "resources": true},
-	ResolveAttrs: map[string]bool{
-		"deps":         true,
-		"exports":      true,
-		"plugins":      true,
-		"runtime_deps": true,
-	},
-}
+var kindWithRuntimeDeps = jvmKindInfo(kindAttrs{
+	nonEmpty: []string{"runtime_deps"},
+	resolve:  []string{"runtime_deps"},
+})
 
-var javaExportKind = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps":         true,
-		"exports":      true,
-		"runtime_deps": true,
-	},
-	ResolveAttrs: map[string]bool{
-		"deps":         true,
-		"exports":      true,
-		"runtime_deps": true,
-	},
-}
+// associates and module_name are populated while resolving a generated
+// java_test_suite, and must be managed together because rules_kotlin rejects
+// both. Keep them suite-specific: java_binary and the concrete Java test kinds
+// do not accept these attributes.
+var javaTestSuiteKind = jvmKindInfo(kindAttrs{
+	resolve: []string{"associates", "module_name", "runtime_deps"},
+})
 
-var kotlinLibraryKind = rule.KindInfo{
-	NonEmptyAttrs: map[string]bool{
-		"deps":    true,
-		"exports": true,
-		"srcs":    true,
-	},
+var kindWithoutRuntimeDeps = jvmKindInfo(kindAttrs{})
+
+var javaLibraryKind = jvmKindInfo(kindAttrs{
+	nonEmpty: []string{"exports"},
+	resolve:  []string{"exports", "runtime_deps"},
+})
+
+var javaExportKind = jvmKindInfo(kindAttrs{
+	nonEmpty: []string{"exports", "runtime_deps"},
+	resolve:  []string{"exports", "runtime_deps"},
+})
+
+var kotlinLibraryKind = jvmKindInfo(kindAttrs{
+	nonEmpty: []string{"exports"},
 	// associates and module_name are populated in the resolve phase
 	// (populateProductionAssociatesAttr); manage them so re-runs keep them in sync instead
 	// of preserving a stale value.
-	MergeableAttrs: map[string]bool{"srcs": true, "resources": true, "associates": true, "module_name": true},
-	ResolveAttrs: map[string]bool{
-		"associates":   true,
-		"deps":         true,
-		"exports":      true,
-		"runtime_deps": true,
-	},
-}
+	mergeable: []string{"associates", "module_name"},
+	resolve:   []string{"associates", "exports", "module_name", "runtime_deps"},
+})
 
 var pkgFilesKind = rule.KindInfo{
 	NonEmptyAttrs:  map[string]bool{"srcs": true},
 	MergeableAttrs: map[string]bool{"srcs": true},
 }
 
-func (l javaLang) Kinds() map[string]rule.KindInfo {
-	kinds := map[string]rule.KindInfo{
-		"java_binary":        kindWithRuntimeDeps,
-		"java_junit5_test":   javaTestKind,
-		"java_library":       javaLibraryKind,
-		"java_export":        javaExportKind,
-		"java_test":          javaTestKind,
-		"java_test_suite":    javaTestKind,
-		"java_proto_library": kindWithoutRuntimeDeps,
-		"java_grpc_library":  kindWithoutRuntimeDeps,
-		"kt_jvm_library":     kotlinLibraryKind,
-		"pkg_files":          pkgFilesKind,
+var kindSpecs = map[string]kindSpec{
+	"alias": {info: rule.KindInfo{
+		NonEmptyAttrs:  map[string]bool{"actual": true},
+		MergeableAttrs: map[string]bool{"actual": true, "deprecation": true, "testonly": true, "visibility": true},
+	}},
+	"java_binary":        {info: kindWithRuntimeDeps},
+	"java_junit5_test":   {info: kindWithRuntimeDeps},
+	"java_library":       {info: javaLibraryKind, roles: roleJvmLibrary | roleSourceLibrary},
+	"java_export":        {info: javaExportKind, roles: roleJvmLibrary | roleExport},
+	"java_test":          {info: kindWithRuntimeDeps},
+	"java_test_suite":    {info: javaTestSuiteKind, roles: roleTestSuite},
+	"java_proto_library": {info: kindWithoutRuntimeDeps, roles: roleJvmLibrary | roleProto},
+	"java_grpc_library":  {info: kindWithoutRuntimeDeps, roles: roleJvmLibrary | roleProto},
+	"kt_jvm_library":     {info: kotlinLibraryKind, roles: roleJvmLibrary | roleSourceLibrary | roleKotlin},
+	"kt_jvm_export":      {info: kotlinLibraryKind, roles: roleJvmLibrary | roleExport | roleKotlin},
+	"pkg_files":          {info: pkgFilesKind},
+}
+
+func configFor(c *config.Config, pkg string) *javaconfig.Config {
+	if c == nil {
+		return nil
+	}
+	cfgs, _ := c.Exts[languageName].(javaconfig.Configs)
+	return cfgs[pkg]
+}
+
+func (l *javaLang) Kinds() map[string]rule.KindInfo {
+	kinds := make(map[string]rule.KindInfo, len(kindSpecs))
+	for kind, spec := range kindSpecs {
+		info := spec.info
+		if spec.roles&roleSourceLibrary != 0 {
+			info.ResolveAttrs = maps.Clone(info.ResolveAttrs)
+			info.ResolveAttrs["visibility"] = true
+		}
+		kinds[kind] = info
 	}
 
-	c := l.Configurer.(*Configurer)
-	for _, wrapper := range c.annotationToWrapper {
-		kinds[wrapper.symbol] = javaTestKind
+	for _, wrapper := range l.Configurer.annotationToWrapper {
+		kinds[wrapper.symbol] = kindWithRuntimeDeps
 	}
 
 	return kinds
@@ -252,9 +262,8 @@ var baseJavaLoads = []rule.LoadInfo{
 	},
 }
 
-func (l javaLang) Loads() []rule.LoadInfo {
-	c := l.Configurer.(*Configurer)
-	if len(c.annotationToWrapper) == 0 {
+func (l *javaLang) Loads() []rule.LoadInfo {
+	if len(l.Configurer.annotationToWrapper) == 0 {
 		return baseJavaLoads
 	}
 
@@ -265,7 +274,7 @@ func (l javaLang) Loads() []rule.LoadInfo {
 		}
 	}
 
-	for _, wrapper := range c.annotationToWrapper {
+	for _, wrapper := range l.Configurer.annotationToWrapper {
 		s.Add(wrapper.from, wrapper.symbol)
 	}
 
@@ -279,8 +288,7 @@ func (l javaLang) Loads() []rule.LoadInfo {
 	return loads
 }
 
-func (l javaLang) Fix(c *config.Config, f *rule.File) {
-
+func (l *javaLang) Fix(c *config.Config, f *rule.File) {
 	// We can't put this code in `GenerateRule`, because it doesn't parse the BUILD file at that point,
 	// so we can't identify the `java_export`s already in the file.
 	// And we can't do it at `Imports()` time, because we need to hook into `DoneGeneratingRules`
@@ -331,19 +339,95 @@ func mappedKind(c *config.Config, kind string) string {
 	}
 }
 
-func (l javaLang) DoneGeneratingRules() {
+func (l *javaLang) DoneGeneratingRules() {
 	if l.parser != nil {
 		l.parser.WaitForPrefetch()
 		l.parser.FlushCache()
 		l.parser.ServerManager().Shutdown()
 	}
 	l.javaExportIndex.FinalizeIndex()
-}
-
-func (l javaLang) AfterResolvingDeps(_ context.Context) {
 	if l.hasHadErrors {
 		l.logger.Fatal().Msg("the java extension encountered errors that will create invalid build files")
 	}
+}
+
+func (l *javaLang) AfterResolvingDeps(_ context.Context) {
+	if l.hasHadErrors {
+		l.logger.Fatal().Msg("the java extension encountered errors that will create invalid build files")
+	}
+	for path, file := range l.Resolver.obsoleteBuildFiles {
+		if obsoleteBuildFileOnlyCommentsAndLoads(file) {
+			knownLoads := l.Loads()
+			if c := l.Resolver.obsoleteBuildConfigs[path]; c != nil {
+				knownLoads = loadsWithKindMap(knownLoads, c.KindMap)
+			}
+			merger.FixLoads(file, knownLoads)
+		}
+		if !obsoleteBuildFileIsEmpty(file) {
+			continue
+		}
+		// In Gazelle versions where FixLoads and emit run after AfterResolvingDeps,
+		// syncing file.Content prevents emit from re-creating the deleted file.
+		file.Content = file.Format()
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			l.logger.Fatal().Err(err).Msg("could not delete obsolete build file")
+		}
+	}
+}
+
+func obsoleteBuildFileOnlyCommentsAndLoads(file *rule.File) bool {
+	file.Sync()
+	for _, statement := range file.File.Stmt {
+		switch statement.(type) {
+		case *bzl.CommentBlock, *bzl.LoadStmt:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func loadsWithKindMap(base []rule.LoadInfo, kindMap map[string]config.MappedKind) []rule.LoadInfo {
+	if len(kindMap) == 0 {
+		return base
+	}
+	out := make([]rule.LoadInfo, len(base))
+	for i, li := range base {
+		out[i] = rule.LoadInfo{
+			Name:    li.Name,
+			Symbols: append([]string(nil), li.Symbols...),
+		}
+	}
+	for _, mapped := range kindMap {
+		if mapped.KindLoad == "" {
+			continue
+		}
+		merged := false
+		for i := range out {
+			if out[i].Name == mapped.KindLoad {
+				out[i].Symbols = append(out[i].Symbols, mapped.KindName)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			out = append(out, rule.LoadInfo{
+				Name:    mapped.KindLoad,
+				Symbols: []string{mapped.KindName},
+			})
+		}
+	}
+	return out
+}
+
+func obsoleteBuildFileIsEmpty(file *rule.File) bool {
+	file.Sync()
+	for _, statement := range file.File.Stmt {
+		if _, comment := statement.(*bzl.CommentBlock); !comment {
+			return false
+		}
+	}
+	return true
 }
 
 type shutdownServerOnFatalLogHook struct {

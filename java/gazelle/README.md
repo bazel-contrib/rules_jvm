@@ -111,12 +111,20 @@ Currently, the gazelle plugin makes the following assumptions about the code it'
 
 If these assumptions are violated, the rest of the generation should still function properly, but the specific files which violate the assumptions (or depend on files which violate the assumptions) will not get complete results. We strive to emit warnings when this happens.
 
+Test-only support outside recognised test directories, such as `testFixtures`, must
+set `# gazelle:java_testonly true` in its source-set root BUILD file. Alternatively,
+preserve an existing flag with `testonly = True, # keep`. In module and SCC modes,
+Gazelle may clear an unkept flag when the source plan identifies a production
+library. Imports resolve later, so dependencies on test-only providers do not
+automatically preserve that flag. Explicit configuration is required even when
+the provider is selected by a resolve directive or another Gazelle extension.
+
 We are also aware of the following limitations. This list is not exhaustive, and is not intentional (i.e. if we can fix these limitations, we would like to):
 1. Runtime dependencies are not detected (e.g. loading classes by reflection).
 
 ## Resources
 
-A sourceset's `resources` directory (e.g. `src/main/resources` or `src/test/resources`, next to its `java` directory) gets a `pkg_files` target named `resources` covering every file beneath it, except files hidden by `# gazelle:exclude` or `.bazelignore`. Directories with no remaining files get no target, and Gazelle removes existing references to them from `runtime_deps` and `resources`. Other entries in those attributes are kept. Generated libraries depend on the resources of their own sourceset, and tests (`java_test` and `java_test_suite`) depend on the resources of theirs:
+A sourceset's `resources` directory (e.g. `src/main/resources` or `src/test/resources`, next to its `java` or `kotlin` directory) gets a `pkg_files` target named `resources` covering every file beneath it, except files hidden by `# gazelle:exclude` or `.bazelignore`. Directories with no remaining files get no target, and Gazelle removes existing references to them from `runtime_deps` and `resources`. Other entries in those attributes are kept. Generated libraries depend on the resources of their own sourceset, and tests (`java_test` and `java_test_suite`) depend on the resources of theirs:
 
 - With `package` granularity, the resources directory also gets a `resources_lib` `java_library` wrapping the `pkg_files`, which each library or test adds to its `runtime_deps`.
 - With `module` or `scc` granularity, the module's library and tests reference the `pkg_files` directly in their `resources` attribute: the library gets the resources of the module's production sourcesets, and the tests get those of its test sourcesets.
@@ -192,10 +200,12 @@ The following directives specific to the Java extension are recognized:
 | Strip resources prefix overrides the path-stripping behavior for resources. This is a direct way to specify the resource_strip_prefix for all resources in a directory. Example: `# gazelle:java_strip_resources_prefix my/data/config` |
 | java_test_file_suffixes                           | none                                     |
 | Indicates within a test directory which files are test classes vs utility classes, based on their basename. It should be set up to match the value used for `java_test_suite`'s `test_suffixes` attribute. Accepted values are a comma-delimited list of strings.            |
+| java_testonly                                     | False                                    |
+| Marks generated libraries in this directory and its children as test-only. Required for test-only support outside recognised test directories, unless the existing `testonly` flag is kept with `# keep`. Example: `# gazelle:java_testonly true`. |
 | java_test_suite_naming_convention                 | "{dirname}"                              |
 | Controls the naming of `java_test_suite` targets. The value is a template string where `{dirname}` is replaced with the leaf directory name. For example, `{dirname}_tests` would generate a target named `hello_tests` in a directory called `hello`. When set, the template is the complete name (no automatic `-tests` suffix in module mode). Defaults to `{dirname}` (or `{dirname}-tests` in module mode). |
 | java_test_mode                                    | "suite"                                  |
-| Within a test directory determines the syle of test generation. Suite generates a single `java_test_suite` for the whole directory. File generates one `java_test` rule for each test file in the directory and a `java_library` for the utility classes. Can be either "suite" or "file", defaultes to "suite". |
+| Within a test directory, "suite" generates a single `java_test_suite` when sources match `java_test_file_suffixes`. "file" generates one `java_test` per matching source and a library for helpers. Both modes generate a test-only `java_library` or `kt_jvm_library` when no sources match. Helper-only packages in suite mode retain `<suite>-test-lib` as a deprecated alias. Defaults to "suite". |
 | jvm_kotlin_enabled                                | True                                     |
 | Tells the code generator whether to support `kt_jvm_library` rules for Kotlin sources. Can be either "true" or "false". Defaults to "true". This requires importing the `@rules_kotlin` repository into your workspace if there are any Kotlin sources in the repo. |
 | maven_index_file                                  | "maven_index.json"                       |

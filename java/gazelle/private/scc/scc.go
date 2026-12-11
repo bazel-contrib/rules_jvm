@@ -71,16 +71,53 @@ func New(packagesByDir map[string]*java.Package) (*Graph, error) {
 		packageToDirs[pkg.Name] = append(packageToDirs[pkg.Name], dir)
 	}
 
-	// Fully-qualified name of an `internal` symbol -> directories declaring it.
-	internalOwners := make(map[string][]string)
+	dependencies := make(map[string][]string, len(dirs))
 	for _, dir := range dirs {
-		internal := packagesByDir[dir].InternalClasses
+		for _, imported := range importedPackages(packagesByDir[dir]).SortedSlice() {
+			dependencies[dir] = append(dependencies[dir], packageToDirs[imported]...)
+		}
+	}
+	return NewWithDependencies(packagesByDir, dependencies)
+}
+
+// NewWithDependencies groups resolved directory dependencies, preserving Kotlin
+// internal-symbol coupling. Dependency endpoints must be in packagesByDir.
+func NewWithDependencies(packagesByDir map[string]*java.Package, dependencies map[string][]string) (*Graph, error) {
+	dirs := make([]string, 0, len(packagesByDir))
+	for dir := range packagesByDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for from, owners := range dependencies {
+		if _, ok := packagesByDir[from]; !ok {
+			return nil, fmt.Errorf("scc: unknown dependency source %q", from)
+		}
+		for _, to := range owners {
+			if _, ok := packagesByDir[to]; !ok {
+				return nil, fmt.Errorf("scc: unknown dependency target %q", to)
+			}
+		}
+	}
+
+	// Fully-qualified name of an `internal` symbol -> directories declaring it.
+	type internalOwner struct {
+		directory string
+		boundary  string
+		ambiguous bool
+	}
+	internalOwners := make(map[string][]internalOwner)
+	for _, dir := range dirs {
+		pkg := packagesByDir[dir]
+		internal := pkg.InternalClasses
 		if internal == nil {
 			continue
 		}
 		for _, cn := range internal.SortedSlice() {
 			fqn := cn.FullyQualifiedClassName()
-			internalOwners[fqn] = append(internalOwners[fqn], dir)
+			internalOwners[fqn] = append(internalOwners[fqn], internalOwner{
+				directory: dir, boundary: pkg.InternalAccessBoundary,
+				ambiguous: pkg.AmbiguousInternalClasses.Contains(cn),
+			})
 		}
 	}
 
@@ -100,22 +137,30 @@ func New(packagesByDir map[string]*java.Package) (*Graph, error) {
 		// Edge (a): a directed import-dependency edge for each intra-module import. On
 		// its own this collapses only import cycles; acyclic imports stay separate
 		// targets joined by `deps`.
-		for _, imported := range importedPackages(pkg).SortedSlice() {
-			for _, owner := range packageToDirs[imported] {
-				addEdge(dir, owner)
-			}
+		for _, owner := range dependencies[dir] {
+			addEdge(dir, owner)
 		}
 
 		// Edge (b): referencing another directory's `internal` symbol forces both into
 		// one Kotlin module. "Same module" is symmetric, so the edge is added in BOTH
 		// directions -- that 2-cycle is what collapses an otherwise-acyclic internal
-		// reference into a single group. (The forward direction usually coincides with
+		// reference into a single group, unless a compiler friend contract permits
+		// directional access. (The forward direction usually coincides with
 		// an edge (a) import; the back-edge is what edge (b) contributes.)
 		if pkg.ImportedClasses != nil {
 			for _, cn := range pkg.ImportedClasses.SortedSlice() {
-				for _, owner := range internalOwners[cn.FullyQualifiedClassName()] {
-					addEdge(dir, owner)
-					addEdge(owner, dir)
+				for _, name := range []string{cn.FullyQualifiedClassName(), cn.FullyQualifiedOuterClassName()} {
+					for _, owner := range internalOwners[name] {
+						// A name-only import may select a public overload across publications.
+						// Within a publication, retain coupling for calls to internal overloads.
+						if owner.ambiguous && owner.boundary != "" && pkg.InternalAccessBoundary != "" && owner.boundary != pkg.InternalAccessBoundary {
+							continue
+						}
+						addEdge(dir, owner.directory)
+						if !pkg.InternalAccessFriends[owner.directory] {
+							addEdge(owner.directory, dir)
+						}
+					}
 				}
 			}
 		}
@@ -233,7 +278,7 @@ func tarjanSCC(dirs []string, adjacency map[string]*sorted_set.SortedSet[string]
 // assignNames gives each group a deterministic, module-unique name. The default is
 // the basename of its smallest member directory; collisions (common in module mode,
 // e.g. ".../actions/ui" and ".../eventing/ui") are broken by prepending parent path
-// segments until every name is unique.
+// segments, then adding numeric suffixes if flattened paths still collide.
 func assignNames(groups []*Group) {
 	segments := make([][]string, len(groups))
 	depth := make([]int, len(groups))
@@ -265,8 +310,26 @@ func assignNames(groups []*Group) {
 			break
 		}
 	}
+	counts := make(map[string]int)
+	used := make(map[string]bool)
+	for i := range groups {
+		name := nameOf(i)
+		counts[name]++
+		used[name] = true
+	}
 	for i, g := range groups {
-		g.Name = nameOf(i)
+		name := nameOf(i)
+		if counts[name] > 1 {
+			for suffix := 1; ; suffix++ {
+				candidate := fmt.Sprintf("%s_%d", name, suffix)
+				if !used[candidate] {
+					name = candidate
+					break
+				}
+			}
+		}
+		g.Name = name
+		used[name] = true
 	}
 }
 

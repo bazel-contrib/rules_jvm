@@ -1,0 +1,9 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_test")
+
+# gazelle:java_test_mode file
+# gazelle:map_kind java_test kt_jvm_test @rules_kotlin//kotlin:jvm.bzl
+
+kt_jvm_test(
+    name = "ExampleTest",
+    runtime_deps = ["//src/test/resources:resources_lib"],
+)
