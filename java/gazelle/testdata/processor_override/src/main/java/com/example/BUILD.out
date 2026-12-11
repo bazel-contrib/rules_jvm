@@ -1,0 +1,9 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "example",
+    srcs = ["Example.java"],
+    plugins = ["//:auto_value"],
+    visibility = ["//:__subpackages__"],
+    deps = ["@maven//:com_google_auto_value_auto_value_annotations"],
+)

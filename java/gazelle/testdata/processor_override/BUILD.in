@@ -1,0 +1,12 @@
+load("@rules_java//java:defs.bzl", "java_plugin")
+
+# gazelle:java_annotation_processor_plugin com.google.auto.value.AutoValue.Builder com.google.auto.value.processor.AutoValueProcessor
+# gazelle:resolve java com.google.auto.value.AutoValue @maven//:com_google_auto_value_auto_value_annotations
+# gazelle:resolve java com.google.auto.value.processor.AutoValueProcessor //:auto_value
+
+java_plugin(
+    name = "auto_value",
+    processor_class = "com.google.auto.value.processor.AutoValueProcessor",
+    visibility = ["//visibility:public"],
+    deps = ["@maven//:com_google_auto_value_auto_value"],
+)
