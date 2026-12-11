@@ -9,8 +9,28 @@ option java_package = "com.gazelle.java.javaparser.v0";
 // JavaParser service is the RPCs between the gazelle java extension and the
 // java and Kotlin parsers.
 service JavaParser {
+  // Fingerprint the running parser and its dependencies for metadata reuse.
+  rpc CacheIdentity(CacheIdentityRequest) returns (CacheIdentityResponse) {}
   // Parse a Java or Kotlin package.
   rpc ParsePackage(ParsePackageRequest) returns (Package) {}
+
+  // Speculatively parse independent Java packages, isolating failures.
+  rpc ParseJavaPackages(ParseJavaPackagesRequest) returns (ParseJavaPackagesResponse) {}
+}
+
+message CacheIdentityRequest {}
+message CacheIdentityResponse {
+  string identity = 1;
+}
+
+message ParseJavaPackagesRequest {
+  repeated ParsePackageRequest packages = 1;
+}
+
+message ParseJavaPackagesResponse {
+  // Both maps use the workspace-relative directory as their key.
+  map<string, Package> packages = 1;
+  map<string, string> errors = 2;
 }
 
 // GL request to BFG to get imports during the Generate phase.

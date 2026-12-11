@@ -19,10 +19,21 @@ type Runner struct {
 	logger        zerolog.Logger
 	rpc           pb.JavaParserClient
 	serverManager *servermanager.ServerManager
+	prefetch      *prefetch
+	cache         *parseCache
+	parserSlots   chan struct{}
 }
 
-func NewRunner(logger zerolog.Logger, repoRoot string, javaLogLevel string) (*Runner, error) {
-	serverManager, err := servermanager.New(repoRoot, javaLogLevel)
+func NewRunner(logger zerolog.Logger, repoRoot string, javaLogLevel string, workers int) (*Runner, error) {
+	cpus := availableCPUs()
+	if workers == 0 {
+		workers = cpus
+	}
+	if workers < 1 {
+		return nil, fmt.Errorf("Java parser workers must be positive")
+	}
+	logger.Debug().Int("workers", workers).Int("cpus", cpus).Msg("Java parser concurrency")
+	serverManager, err := servermanager.New(repoRoot, javaLogLevel, cpus)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create javaparser server manager: %v", err)
 	}
@@ -36,6 +47,7 @@ func NewRunner(logger zerolog.Logger, repoRoot string, javaLogLevel string) (*Ru
 		logger:        logger.With().Str("_c", "javaparser").Logger(),
 		rpc:           pb.NewJavaParserClient(conn),
 		serverManager: serverManager,
+		parserSlots:   make(chan struct{}, workers),
 	}, nil
 }
 
@@ -48,7 +60,7 @@ type ParsePackageRequest struct {
 	Files []string
 }
 
-func (r Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*java.Package, error) {
+func (r *Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*java.Package, error) {
 	defer func(t time.Time) {
 		r.logger.Debug().
 			Str("duration", time.Since(t).String()).
@@ -56,7 +68,7 @@ func (r Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*jav
 			Msg("parse package done")
 	}(time.Now())
 
-	resp, err := r.rpc.ParsePackage(ctx, &pb.ParsePackageRequest{Rel: in.Rel, Files: in.Files})
+	resp, err := r.parsePackage(ctx, &pb.ParsePackageRequest{Rel: in.Rel, Files: in.Files})
 	if err != nil {
 		if grpcErr, ok := status.FromError(err); ok {
 			// gRPC is an implementation detail of the javaparser layer, and shouldn't be relied on by higher layers.
