@@ -133,8 +133,7 @@ public class GrpcServer {
 
       ParsedPackageData data = new ParsedPackageData();
       if (!kotlinFiles.isEmpty()) {
-        try {
-          KtParser parser = new KtParser();
+        try (KtParser parser = new KtParser()) {
           ParsedPackageData kotlinData = parser.parseClasses(kotlinFiles);
           data.merge(kotlinData);
         } catch (Exception ex) {
@@ -192,6 +191,7 @@ public class GrpcServer {
               .addAllInternalClasses(data.internalTypes)
               .addAllDeclaredClasses(data.declaredTypes)
               .addAllImportedPackagesWithoutSpecificClasses(data.usedPackagesWithoutSpecificTypes)
+              .addAllWildcardImports(data.wildcardImports)
               .addAllMains(data.mainClasses);
       for (Map.Entry<String, PerClassData> classEntry : data.perClassData.entrySet()) {
         PerClassMetadata.Builder perClassMetadata =

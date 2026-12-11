@@ -42,6 +42,20 @@ class TypeNameResolverTest {
   }
 
   @Test
+  void nestedTypeFallsBackToCurrentPackage() {
+    assertEquals(
+        Optional.of("com.example.Outer.Inner"),
+        TypeNameResolver.resolve("Outer.Inner", Map.of(), "com.example", Set.of()));
+  }
+
+  @Test
+  void excludedOuterTypeSuppressesNestedTypeFallback() {
+    assertEquals(
+        Optional.empty(),
+        TypeNameResolver.resolve("LocalType.Inner", Map.of(), "pkg", Set.of("LocalType")));
+  }
+
+  @Test
   void excludedNameSuppressesSamePackageFallback() {
     assertEquals(
         Optional.empty(),
@@ -89,5 +103,28 @@ class TypeNameResolverTest {
     assertEquals(
         Optional.of("java.util.UUID"),
         TypeNameResolver.resolve("UUID", Map.of("UUID", "java.util.UUID"), "pkg", Set.of("UUID")));
+  }
+
+  @Test
+  void annotationKeepsTrailingComponentsOfImportedOuterType() {
+    assertEquals(
+        Optional.of("com.example.Outer.Ann"),
+        TypeNameResolver.resolveAnnotation(
+            "Outer.Ann", Map.of("Outer", "com.example.Outer"), "pkg", Set.of()));
+  }
+
+  @Test
+  void unimportedAnnotationFallsBackToCurrentPackage() {
+    assertEquals(
+        Optional.of("com.example.Marker"),
+        TypeNameResolver.resolveAnnotation("Marker", Map.of(), "com.example", Set.of()));
+  }
+
+  @Test
+  void excludedAnnotationIsNotAttributedToCurrentPackage() {
+    assertEquals(
+        Optional.empty(),
+        TypeNameResolver.resolveAnnotation(
+            "Deprecated", Map.of(), "com.example", Set.of("Deprecated")));
   }
 }

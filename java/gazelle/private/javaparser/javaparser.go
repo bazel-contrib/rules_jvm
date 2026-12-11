@@ -154,6 +154,7 @@ func (r Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*jav
 		InternalClasses:                        internalClasses,
 		DeclaredClasses:                        declaredClasses,
 		ImportedPackagesWithoutSpecificClasses: importedPackages,
+		WildcardImports:                        sorted_set.NewSortedSet(resp.GetWildcardImports()),
 		Mains:                                  mains,
 		Files:                                  sorted_set.NewSortedSet(in.Files),
 		TestPackage:                            java.IsTestPackage(in.Rel),

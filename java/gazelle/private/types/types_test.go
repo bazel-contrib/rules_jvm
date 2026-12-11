@@ -5,6 +5,30 @@ import (
 	"testing"
 )
 
+var classNameResult string
+
+func TestFullyQualifiedNamesDoNotAllocate(t *testing.T) {
+	for _, name := range []string{"com.example.Outer.Inner", "Outer.Inner", "com.example.Outer.", "Outer"} {
+		t.Run(name, func(t *testing.T) {
+			parsed, err := ParseClassName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			constructed := NewClassName(parsed.PackageName(), parsed.BareOuterClassName())
+			for _, class := range []*ClassName{parsed, &constructed} {
+				for _, getName := range []func() string{class.FullyQualifiedClassName, class.FullyQualifiedOuterClassName} {
+					if allocations := testing.AllocsPerRun(100, func() { classNameResult = getName() }); allocations != 0 {
+						t.Errorf("name lookup allocated %g times", allocations)
+					}
+				}
+			}
+			if got, want := parsed.FullyQualifiedOuterClassName(), constructed.FullyQualifiedClassName(); got != want {
+				t.Errorf("outer name: got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestParseClassName(t *testing.T) {
 	for name, tc := range map[string]struct {
 		from    string
@@ -41,6 +65,22 @@ func TestParseClassName(t *testing.T) {
 				innerClassNames:    []string{"Inner", "Nested"},
 			},
 		},
+		"lowercase nested proto types": {
+			from: "com.example.Outer.lowercase_nested.Value",
+			want: &ClassName{
+				packageName:        NewPackageName("com.example"),
+				bareOuterClassName: "Outer",
+				innerClassNames:    []string{"lowercase_nested", "Value"},
+			},
+		},
+		"static member": {
+			from: "org.example.DSL.noCondition",
+			want: &ClassName{
+				packageName:        NewPackageName("org.example"),
+				bareOuterClassName: "DSL",
+				innerClassNames:    []string{"noCondition"},
+			},
+		},
 		"anonymous inner": {
 			from: "com.example.Simple.",
 			want: &ClassName{
@@ -66,6 +106,7 @@ func TestParseClassName(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := ParseClassName(tc.from)
+			tc.want.fullyQualifiedClassName = tc.from
 			if tc.wantErr && err != nil {
 				t.Fatal("wanted error, got nil error")
 			}

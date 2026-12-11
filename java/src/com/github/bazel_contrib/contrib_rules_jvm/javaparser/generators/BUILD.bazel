@@ -15,6 +15,9 @@ java_library(
         "TimeoutHandler.java",
         "TypeNameResolver.java",
     ],
+    # Consumers building with --javacopt=-Xlint:all --javacopt=-Werror would
+    # fail on [rawtypes] and [this-escape] warnings in this parser code.
+    javacopts = ["-Xlint:none"],
     visibility = ["//java/test/com/github/bazel_contrib/contrib_rules_jvm/javaparser:__subpackages__"],
     runtime_deps = [
         "@contrib_rules_jvm_deps//:io_grpc_grpc_netty",  #keep

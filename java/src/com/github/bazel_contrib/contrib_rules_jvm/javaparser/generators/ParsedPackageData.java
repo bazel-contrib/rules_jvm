@@ -1,19 +1,23 @@
 package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
-class ParsedPackageData {
+public class ParsedPackageData {
   /** Packages defined. */
   final Set<String> packages = new TreeSet<>();
 
   /** The fully qualified name of types that are imported. */
   final Set<String> usedTypes = new TreeSet<>();
 
-  /** The name of passages that are imported for wildcards or (in Kotlin) direct function access. */
+  /** Packages imported by wildcard or as a fallback for named Kotlin functions. */
   final Set<String> usedPackagesWithoutSpecificTypes = new TreeSet<>();
+
+  /** Explicit on-demand imports, including type and static imports, with the trailing ".*". */
+  final Set<String> wildcardImports = new TreeSet<>();
 
   /** The fully qualified names of types that should be exported by this build rule. */
   final Set<String> exportedTypes = new TreeSet<>();
@@ -24,6 +28,12 @@ class ParsedPackageData {
    * classes can be matched against them to detect cross-package {@code internal} coupling.
    */
   final Set<String> internalTypes = new TreeSet<>();
+
+  /** Internal names that also have a public declaration in the parsed files. */
+  final Set<String> ambiguousInternalTypes = new TreeSet<>();
+
+  /** Whether any Kotlin {@code internal} declaration was seen at any nesting depth. */
+  boolean hasInternalDeclarations;
 
   /**
    * Importable top-level declarations provided by this package. Kotlin top-level functions and
@@ -42,12 +52,39 @@ class ParsedPackageData {
 
   ParsedPackageData() {}
 
+  public Set<String> packages() {
+    return Collections.unmodifiableSet(packages);
+  }
+
+  public Set<String> usedTypes() {
+    return Collections.unmodifiableSet(usedTypes);
+  }
+
+  public Set<String> usedPackagesWithoutSpecificTypes() {
+    return Collections.unmodifiableSet(usedPackagesWithoutSpecificTypes);
+  }
+
+  public Set<String> exportedTypes() {
+    return Collections.unmodifiableSet(exportedTypes);
+  }
+
+  public Set<String> mainClasses() {
+    return Collections.unmodifiableSet(mainClasses);
+  }
+
+  public Set<String> classNames() {
+    return Collections.unmodifiableSet(perClassData.keySet());
+  }
+
   void merge(ParsedPackageData other) {
     packages.addAll(other.packages);
     usedTypes.addAll(other.usedTypes);
     usedPackagesWithoutSpecificTypes.addAll(other.usedPackagesWithoutSpecificTypes);
+    wildcardImports.addAll(other.wildcardImports);
     exportedTypes.addAll(other.exportedTypes);
     internalTypes.addAll(other.internalTypes);
+    ambiguousInternalTypes.addAll(other.ambiguousInternalTypes);
+    hasInternalDeclarations |= other.hasInternalDeclarations;
     declaredTypes.addAll(other.declaredTypes);
     mainClasses.addAll(other.mainClasses);
     for (Map.Entry<String, PerClassData> classData : other.perClassData.entrySet()) {

@@ -1,6 +1,5 @@
 package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 
-import java.util.Map;
 import java.util.Objects;
 import java.util.SortedMap;
 import java.util.SortedSet;
@@ -38,26 +37,27 @@ class PerClassData {
   final SortedMap<String, SortedSet<String>> perMethodAnnotations;
   final SortedMap<String, SortedSet<String>> perFieldAnnotations;
 
+  void addAnnotation(String annotation) {
+    annotations.add(annotation);
+  }
+
+  /** Methods are keyed by name, with {@code <init>} for constructors. */
+  void addMethodAnnotation(String method, String annotation) {
+    perMethodAnnotations.computeIfAbsent(method, unused -> new TreeSet<>()).add(annotation);
+  }
+
+  void addFieldAnnotation(String field, String annotation) {
+    perFieldAnnotations.computeIfAbsent(field, unused -> new TreeSet<>()).add(annotation);
+  }
+
   public void merge(PerClassData other) {
     annotations.addAll(other.annotations);
-    for (Map.Entry<String, SortedSet<String>> methodAndAnnotations :
-        other.perMethodAnnotations.entrySet()) {
-      SortedSet<String> existing = perMethodAnnotations.get(methodAndAnnotations.getKey());
-      if (existing == null) {
-        existing = new TreeSet<>();
-        perMethodAnnotations.put(methodAndAnnotations.getKey(), existing);
-      }
-      existing.addAll(methodAndAnnotations.getValue());
-    }
-    for (Map.Entry<String, SortedSet<String>> fieldAndAnnotations :
-        other.perFieldAnnotations.entrySet()) {
-      SortedSet<String> existing = perFieldAnnotations.get(fieldAndAnnotations.getKey());
-      if (existing == null) {
-        existing = new TreeSet<>();
-        perFieldAnnotations.put(fieldAndAnnotations.getKey(), existing);
-      }
-      existing.addAll(fieldAndAnnotations.getValue());
-    }
+    other.perMethodAnnotations.forEach(
+        (method, methodAnnotations) ->
+            methodAnnotations.forEach(annotation -> addMethodAnnotation(method, annotation)));
+    other.perFieldAnnotations.forEach(
+        (field, fieldAnnotations) ->
+            fieldAnnotations.forEach(annotation -> addFieldAnnotation(field, annotation)));
   }
 
   @Override
