@@ -13,8 +13,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -32,22 +30,26 @@ import org.junit.platform.launcher.TestPlan;
 
 public class BazelJUnitOutputListener implements TestExecutionListener, Closeable {
   public static final Logger LOG = Logger.getLogger(BazelJUnitOutputListener.class.getName());
-  private final XMLStreamWriter xml;
 
   private final Object resultsLock = new Object();
   // Commented out to avoid adding a dependency to building the test runner.
   // This is really just documentation until someone actually turns on a static analyser.
   // If they do, we can decide whether we want to pick up the dependency.
   // @GuardedBy("resultsLock")
-  private final Map<UniqueId, TestData> results = new ConcurrentHashMap<>();
+  private final XMLStreamWriter xml;
+  // @GuardedBy("resultsLock")
+  private final Map<UniqueId, TestData> results = new HashMap<>();
+  // @GuardedBy("resultsLock")
   private TestPlan testPlan;
 
   // If we have already closed this listener, we shouldn't write any more XML.
-  private final AtomicBoolean hasClosed = new AtomicBoolean();
+  // @GuardedBy("resultsLock")
+  private boolean hasClosed;
   // Whether test-running was interrupted (e.g. because our tests timed out and we got SIGTERM'd)
   // and when writing results we want to flush any pending tests as interrupted,
   // rather than ignoring them because they're incomplete.
-  private final AtomicBoolean wasInterrupted = new AtomicBoolean();
+  // @GuardedBy("resultsLock")
+  private boolean wasInterrupted;
 
   public BazelJUnitOutputListener(Path xmlOut) {
     try {
@@ -66,30 +68,40 @@ public class BazelJUnitOutputListener implements TestExecutionListener, Closeabl
 
   @Override
   public void testPlanExecutionStarted(TestPlan testPlan) {
-    this.testPlan = testPlan;
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      this.testPlan = testPlan;
 
-    try {
-      // Closed when we call `testPlanExecutionFinished`
-      xml.writeStartElement("testsuites");
-    } catch (XMLStreamException e) {
-      throw new RuntimeException(e);
+      try {
+        // Closed when we call `testPlanExecutionFinished`
+        xml.writeStartElement("testsuites");
+      } catch (XMLStreamException e) {
+        throw new RuntimeException(e);
+      }
     }
   }
 
   @Override
   public void testPlanExecutionFinished(TestPlan testPlan) {
-    if (this.testPlan == null) {
-      throw new IllegalStateException("Test plan is not currently executing");
-    }
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      if (this.testPlan == null) {
+        throw new IllegalStateException("Test plan is not currently executing");
+      }
 
-    try {
-      // Closing `testsuites` element
-      xml.writeEndElement();
-    } catch (XMLStreamException e) {
-      throw new RuntimeException(e);
-    }
+      try {
+        // Closing `testsuites` element
+        xml.writeEndElement();
+      } catch (XMLStreamException e) {
+        throw new RuntimeException(e);
+      }
 
-    this.testPlan = null;
+      this.testPlan = null;
+    }
   }
 
   // Requires the caller to have acquired resultsLock.
@@ -165,87 +177,108 @@ public class BazelJUnitOutputListener implements TestExecutionListener, Closeabl
 
   @Override
   public void dynamicTestRegistered(TestIdentifier testIdentifier) {
-    getResult(testIdentifier).setDynamic(true);
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      getResult_locked(testIdentifier).setDynamic(true);
+    }
   }
 
   @Override
   public void executionSkipped(TestIdentifier testIdentifier, String reason) {
-    getResult(testIdentifier).mark(TestExecutionResult.aborted(null)).skipReason(reason);
-    outputIfTestRootIsComplete(testIdentifier);
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      getResult_locked(testIdentifier).mark(TestExecutionResult.aborted(null)).skipReason(reason);
+      outputIfTestRootIsComplete_locked(testIdentifier);
+    }
   }
 
   @Override
   public void executionStarted(TestIdentifier testIdentifier) {
-    getResult(testIdentifier).started();
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      getResult_locked(testIdentifier).started();
+    }
   }
 
   @Override
   public void executionFinished(
       TestIdentifier testIdentifier, TestExecutionResult testExecutionResult) {
-    getResult(testIdentifier).mark(testExecutionResult);
-    outputIfTestRootIsComplete(testIdentifier);
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      getResult_locked(testIdentifier).mark(testExecutionResult);
+      outputIfTestRootIsComplete_locked(testIdentifier);
+    }
   }
 
-  private void outputIfTestRootIsComplete(TestIdentifier testIdentifier) {
+  // @GuardedBy("resultsLock")
+  private void outputIfTestRootIsComplete_locked(TestIdentifier testIdentifier) {
     if (!testPlan.getRoots().contains(testIdentifier)) {
       return;
     }
 
-    output(false, testIdentifier.getUniqueIdObject().getEngineId().orElse(null));
+    output_locked(false, testIdentifier.getUniqueIdObject().getEngineId().orElse(null));
   }
 
-  private void output(boolean includeIncompleteTests, /*@Nullable*/ String engineId) {
-    synchronized (this.resultsLock) {
-      List<TestData> testCases = findTestCases_locked(engineId);
-      Map<TestData, List<TestData>> testSuites =
-          matchTestCasesToSuites_locked(testCases, includeIncompleteTests);
+  // @GuardedBy("resultsLock")
+  private void output_locked(boolean includeIncompleteTests, /*@Nullable*/ String engineId) {
+    List<TestData> testCases = findTestCases_locked(engineId);
+    Map<TestData, List<TestData>> testSuites =
+        matchTestCasesToSuites_locked(testCases, includeIncompleteTests);
 
-      // Write the results
-      try {
-        for (Map.Entry<TestData, List<TestData>> suiteAndTests : testSuites.entrySet()) {
-          TestData suite = suiteAndTests.getKey();
-          List<TestData> tests = suiteAndTests.getValue();
-          if (suite.getResult() != null
-              && suite.getResult().getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
-            // If a test suite fails or is skipped, all its tests must be included in the XML output
-            // with the same result as the suite, since the XML format does not support marking a
-            // suite as failed or skipped. This aligns with Bazel's XmlWriter for JUnitRunner.
-            getTestsFromSuite(suite.getId())
-                .forEach(
-                    testIdentifier -> {
-                      TestData test = results.get(testIdentifier.getUniqueIdObject());
-                      if (test == null) {
-                        // add test to results.
-                        test = getResult(testIdentifier);
-                        tests.add(test);
-                      }
-                      test.mark(suite.getResult()).skipReason(suite.getSkipReason());
-                    });
-          }
-          new TestSuiteXmlRenderer(testPlan).toXml(xml, suite, tests);
+    // Write the results
+    try {
+      for (Map.Entry<TestData, List<TestData>> suiteAndTests : testSuites.entrySet()) {
+        TestData suite = suiteAndTests.getKey();
+        List<TestData> tests = suiteAndTests.getValue();
+        if (suite.getResult() != null
+            && suite.getResult().getStatus() != TestExecutionResult.Status.SUCCESSFUL) {
+          // If a test suite fails or is skipped, all its tests must be included in the XML output
+          // with the same result as the suite, since the XML format does not support marking a
+          // suite as failed or skipped. This aligns with Bazel's XmlWriter for JUnitRunner.
+          getTestsFromSuite_locked(suite.getId())
+              .forEach(
+                  testIdentifier -> {
+                    TestData test = results.get(testIdentifier.getUniqueIdObject());
+                    if (test == null) {
+                      // add test to results.
+                      test = getResult_locked(testIdentifier);
+                      tests.add(test);
+                    }
+                    test.mark(suite.getResult()).skipReason(suite.getSkipReason());
+                  });
         }
-      } catch (XMLStreamException e) {
-        throw new RuntimeException(e);
+        new TestSuiteXmlRenderer(testPlan).toXml(xml, suite, tests);
       }
-
-      // Delete the results we've used to conserve memory. This is safe to do
-      // since we only do this when the test root is complete, so we know that
-      // we won't be adding to the list of suites and test cases for that root
-      // (because tests and containers are arranged in a hierarchy --- the
-      // containers only complete when all the things they contain are
-      // finished. We are leaving all the test data that we have _not_ written
-      // to the XML file.
-      Stream.concat(testCases.stream(), testSuites.keySet().stream())
-          .forEach(data -> results.remove(data.getId().getUniqueIdObject()));
+    } catch (XMLStreamException e) {
+      throw new RuntimeException(e);
     }
+
+    // Delete the results we've used to conserve memory. This is safe to do
+    // since we only do this when the test root is complete, so we know that
+    // we won't be adding to the list of suites and test cases for that root
+    // (because tests and containers are arranged in a hierarchy --- the
+    // containers only complete when all the things they contain are
+    // finished. We are leaving all the test data that we have _not_ written
+    // to the XML file.
+    Stream.concat(testCases.stream(), testSuites.keySet().stream())
+        .forEach(data -> results.remove(data.getId().getUniqueIdObject()));
   }
 
-  private List<TestIdentifier> getTestsFromSuite(TestIdentifier suiteIdentifier) {
+  // @GuardedBy("resultsLock")
+  private List<TestIdentifier> getTestsFromSuite_locked(TestIdentifier suiteIdentifier) {
     return testPlan.getChildren(suiteIdentifier).stream()
         .flatMap(
             testIdentifier -> {
               if (testIdentifier.isContainer()) {
-                return getTestsFromSuite(testIdentifier).stream();
+                return getTestsFromSuite_locked(testIdentifier).stream();
               }
               return Stream.of(testIdentifier);
             })
@@ -254,32 +287,42 @@ public class BazelJUnitOutputListener implements TestExecutionListener, Closeabl
 
   @Override
   public void reportingEntryPublished(TestIdentifier testIdentifier, ReportEntry entry) {
-    getResult(testIdentifier).addReportEntry(entry);
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      getResult_locked(testIdentifier).addReportEntry(entry);
+    }
   }
 
-  private TestData getResult(TestIdentifier id) {
-    synchronized (resultsLock) {
-      return results.computeIfAbsent(id.getUniqueIdObject(), ignored -> new TestData(id));
-    }
+  // @GuardedBy("resultsLock")
+  private TestData getResult_locked(TestIdentifier id) {
+    return results.computeIfAbsent(id.getUniqueIdObject(), ignored -> new TestData(id));
   }
 
   public void closeForInterrupt() {
-    wasInterrupted.set(true);
-    close();
+    synchronized (resultsLock) {
+      wasInterrupted = true;
+      close();
+    }
   }
 
+  @Override
   public void close() {
-    if (hasClosed.getAndSet(true)) {
-      return;
-    }
-    if (wasInterrupted.get()) {
-      output(true, null);
-    }
-    try {
-      xml.writeEndDocument();
-      xml.close();
-    } catch (XMLStreamException e) {
-      LOG.log(Level.SEVERE, "Unable to close xml output", e);
+    synchronized (resultsLock) {
+      if (hasClosed) {
+        return;
+      }
+      hasClosed = true;
+      if (wasInterrupted && testPlan != null) {
+        output_locked(true, null);
+      }
+      try {
+        xml.writeEndDocument();
+        xml.close();
+      } catch (XMLStreamException e) {
+        LOG.log(Level.SEVERE, "Unable to close xml output", e);
+      }
     }
   }
 
