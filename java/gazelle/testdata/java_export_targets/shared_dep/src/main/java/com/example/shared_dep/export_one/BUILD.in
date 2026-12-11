@@ -1,5 +1,6 @@
 load("@contrib_rules_jvm//java:defs.bzl", "java_export")
 
+# keep
 java_export(
     name = "export_one",
     maven_coordinates = "com.example:shared_dep_one:0.1",

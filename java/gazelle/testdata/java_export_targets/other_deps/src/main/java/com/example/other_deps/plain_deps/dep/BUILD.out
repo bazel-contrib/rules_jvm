@@ -1,6 +1,6 @@
-load("@rules_java//java:defs.bzl", "java_library")
+load("//:custom_java_rules.bzl", "custom_java_library")
 
-java_library(
+custom_java_library(
     name = "dep",
     srcs = ["PlainDep.java"],
     visibility = [
@@ -8,4 +8,3 @@ java_library(
         "//other_deps/src/main/java/com/example/other_deps/plain_deps/dep:__pkg__",
     ],
 )
-

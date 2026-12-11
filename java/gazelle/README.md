@@ -119,6 +119,63 @@ library. Imports resolve later, so dependencies on test-only providers do not
 automatically preserve that flag. Explicit configuration is required even when
 the provider is selected by a resolve directive or another Gazelle extension.
 
+A `java_export` or `kt_jvm_export` whose name matches the configured library name
+owns its JVM source subtree, stopping at nested exports. Ownership includes whole
+strongly connected components, regardless of compilation granularity; an SCC
+crossing export boundaries is an error. Gazelle maintains `srcs`, `deps` and
+`exports`, including packages that nothing else imports. Nested exports are
+referenced only through actual source dependencies. Use a different target name
+or `# keep` for a manually maintained export.
+
+Local sources compile in a separate `<export-name>-sources` library, which the
+export aggregates. This lets descendants depend on those classes without creating
+a cycle through the aggregate. Explicit runtime dependencies are preserved.
+
+Publications containing Kotlin code declare stdlib as a runtime dependency, even
+when there are no source imports. Stdlib types in their public API promote it to
+an export, giving Maven consumers compile scope. Generated runtime entries carry
+`# gazelle:generated kotlin_stdlib` so source and Maven repository changes can
+remove them without discarding explicit runtime dependencies.
+
+Dependency resolution prefers a publication for declarations bundled into its
+`project_jar`. This includes unpublished transitive `deps`, `exports` and
+`runtime_deps`, even outside its source tree. Separately published dependencies,
+Maven-tagged libraries, compile-only libraries and deployment exclusions keep
+their own providers. For example, exporting JUnit from a library does not redirect
+unrelated JUnit imports through that library. Shared bundled libraries retain
+their original provider when more than one publication includes them, unless one
+of those publications owns the library's subtree.
+
+Gazelle infers jar contents from the indexed BUILD rules and fresh source imports;
+it does not run Bazel analysis. Unknown external providers and publications with
+non-literal `deploy_env` exclusions do not acquire automatic ownership.
+
+To forward an API through its implementation, add a directive in the
+implementation's BUILD file:
+
+```starlark
+# gazelle:java_forward_api implementation //foo/api
+java_export(name = "implementation", maven_coordinates = "example:implementation:1")
+```
+
+The first argument names a JVM export in this BUILD file. The second is a provider
+label, resolved relative to this package. Repeat the directive for additional
+APIs. Gazelle adds each provider to the publication's generated `exports` and
+prefers the publication for that provider's own declarations, including source
+and generated libraries bundled in the API's jar. Separately published API
+dependencies keep their own providers. Internal API edges
+and implementation dependencies retain their original providers to avoid cycles.
+Conflicting preferences for the same declarations are errors. The directive is
+local to its BUILD file and works with mapped JVM export kinds.
+
+Use `# gazelle:java_export_additional_kinds custom_jvm_library` to include JVM
+libraries produced by other extensions, even when no sources import them. The
+space-separated list is inherited; a child directive replaces it, and an empty
+value clears it. These extensions must precede Java in the Gazelle language list
+so their newly generated rules are available for aggregation. They retain control
+of generation and dependency resolution; Java assigns ownership by Bazel package
+and projects cross-resolver results through the owning export.
+
 We are also aware of the following limitations. This list is not exhaustive, and is not intentional (i.e. if we can fix these limitations, we would like to):
 1. Runtime dependencies are not detected (e.g. loading classes by reflection).
 
@@ -174,6 +231,8 @@ The following directives specific to the Java extension are recognized:
 | Tells the code generator about extra imports to add when specific annotations are detected. Useful when annotation processors generate code that imports classes not present in the source. Format: `# gazelle:java_annotation_processor_extra_imports com.example.Annotation com.example.ExtraImport` |
 | java_exclude_artifact                             | none                                     |
 | Tells the resolver to disregard a given maven artifact. Used to resolve duplicate artifacts  |
+| java_export_additional_kinds                       | none                                     |
+| Space-separated additional JVM library kinds eligible for subtree aggregation, such as `custom_jvm_library`. Inherited by subdirectories; a child directive replaces the list, and an empty value clears it. |
 | java_extension                                    | enabled                                  |
 | Controls if this Java extension is enabled or not. Sub-packages inherit this value. Can be either "enabled" or "disabled". Defaults to "enabled".                                |
 | java_generate_binary                              | True                                     |
@@ -193,7 +252,9 @@ The following directives specific to the Java extension are recognized:
 | java_module_granularity                           | "package"                                |
 | Controls whether this Java module has a module granularity or a package granularity Package granularity builds a `java_library` or `java_test_suite` for eash directory (bazel). Module graularity builds a `java_library` or `java_test_suite` for a directory and all subdirectories. This can be useful for resolving dependency loops in closely releated code. Can be either "package" or "module", defaults to "package". |
 | java_resolve_to_java_exports                      | True                                     |
-| Tells the code generator to favour resolving dependencies to java_exports where possible. If enabled, generated libraries will try to depend on java_exports targets that export a given package, instead of the underlying library. This allows monorepos to closely match a traditional Gradle/Maven model where subprojects are published in jars. Can be either "true" or "false". Defaults to "true". can only be set at the root of the repository. |
+| Prefer the JVM publication that bundles a provider's declarations, or an explicit `java_forward_api`, when resolving dependencies. Can be either "true" or "false". Defaults to "true". Child packages inherit their parent's value and may override it once. This controls dependency labels in the consuming package. |
+| java_forward_api                                  | none                                     |
+| An export target name and a provider label whose own declarations should resolve through that export. Adds the provider to generated `exports`. Repeatable and local to the BUILD file; see the example above. |
 | java_sourceset_root                               | none                                     |
 | Sourceset root explicitly marks a directory as the root of a sourceset. This provides a clear override to the auto-detection algorithm. Example: `# gazelle:java_sourceset_root my/custom/src` |
 | java_strip_resources_prefix                       | none                                     |

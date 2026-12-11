@@ -5,7 +5,7 @@ java_export(
     maven_coordinates = "com.example:module2:0.1",
     visibility = ["//:__subpackages__"],
     exports = [
-        # baz should be imported transitively
         "//module2/src/main/java/com/example/module2/bar",
+        "//module2/src/main/java/com/example/module2/baz",
     ],
 )

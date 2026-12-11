@@ -1,0 +1,10 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "api",
+    srcs = ["NotUsed.java"],
+    visibility = [
+        "//package/src/main/java/unused_nested:__pkg__",
+        "//package/src/main/java/unused_nested/api:__pkg__",
+    ],
+)

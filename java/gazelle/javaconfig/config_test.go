@@ -173,3 +173,24 @@ func TestGenerateProtoInheritsToChild(t *testing.T) {
 		t.Fatalf("child did not inherit generateProto=false from parent; got true")
 	}
 }
+
+func TestResolveToJavaExportsIsInheritedAndCanBeOverridden(t *testing.T) {
+	root := javaconfig.New("/tmp")
+	if !root.ResolveToJavaExports() || !root.NewChild().ResolveToJavaExports() {
+		t.Fatal("default projection must remain enabled")
+	}
+	root.SetResolveToJavaExports(false)
+	child := root.NewChild()
+	if child.ResolveToJavaExports() || !child.CanSetResolveToJavaExports() {
+		t.Fatal("child must inherit disabled projection and permit its own override")
+	}
+	child.SetResolveToJavaExports(true)
+	grandchild := child.NewChild()
+	grandchild.SetResolveToJavaExports(false)
+	if root.ResolveToJavaExports() || root.NewChild().ResolveToJavaExports() || !child.ResolveToJavaExports() || !child.NewChild().ResolveToJavaExports() || grandchild.ResolveToJavaExports() {
+		t.Fatal("overrides must remain local and descendants must inherit their nearest parent")
+	}
+	if root.CanSetResolveToJavaExports() || child.CanSetResolveToJavaExports() || grandchild.CanSetResolveToJavaExports() {
+		t.Fatal("each package must reject a second initialisation")
+	}
+}

@@ -1,14 +1,18 @@
 package gazelle
 
 import (
+	"fmt"
 	"path"
 	"slices"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/component"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/provider"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/scc"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
@@ -103,7 +107,16 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 		return
 	}
 	jr.inferredProviderDependencies, jr.providerPublications, jr.forwardedAPIs = nil, nil, nil
+	jr.kotlinPublicationDeps = nil
 	jr.loadFixerTables = nil
+	for _, file := range jr.additionalFiles {
+		cfg := jr.configs[file.Pkg]
+		for _, r := range file.Rules {
+			if additionalExportKind(cfg, file.Pkg, r.Kind()) {
+				jr.recordProviderRule(cfg, r, file)
+			}
+		}
+	}
 	if len(jr.providerRules) == 0 {
 		return
 	}
@@ -154,7 +167,11 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 			edges = append(edges, component.Edge{From: lbl, To: compiler, Kind: component.Containment})
 		}
 		isBoundary := kindSpecs[facts.kind].roles&roleExport != 0
+		isSubtree := isBoundary && isSubtreeExport(record.config, record.file, r)
 		for attr, kind := range map[string]component.EdgeKind{"deps": component.Dependency, "exports": component.Export, "runtime_deps": component.Runtime, "associates": component.Associate, "kotlin_associates": component.Associate, "embed": component.Embed} {
+			if isSubtree && (attr == "deps" || attr == "exports") {
+				continue // Retained membership may be stale; source ownership replaces it.
+			}
 			for _, to := range ruleLabelAttrs(r, attr, lbl) {
 				to = normalizeLabelPreference(to, c.RepoName, lbl)
 				edgeKind := kind
@@ -185,6 +202,22 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 		jr.providersFailed = true
 		return
 	}
+	subtreeEdges, err := jr.subtreeExportEdges(registry)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("could not determine JVM export ownership")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+	edges = append(edges, subtreeEdges...)
+	reexports, err := jr.forwardAPIEdges(labels)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("invalid JVM API forwarding")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+	edges = append(edges, reexports...)
 	for _, p := range registry.Providers() {
 		for _, class := range p.PublicAPIClasses() {
 			for _, owner := range registry.ProvidersForClass(class) {
@@ -209,6 +242,165 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 		inferred[lbl] = jr.inferProviderDependencies(registry, lbl, jr.providerRules[lbl])
 	}
 	jr.inferredProviderDependencies = inferred
+	jr.forwardedAPIs, err = jr.indexForwardedAPIs(reexports)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("invalid JVM API forwarding")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+}
+
+func (jr *Resolver) forwardAPIEdges(labels []label.Label) ([]component.Edge, error) {
+	var edges []component.Edge
+	seen := make(map[string]bool)
+	for _, lbl := range labels {
+		record := jr.providerRules[lbl]
+		file := record.file
+		if seen[file.Pkg] {
+			continue
+		}
+		seen[file.Pkg] = true
+		for _, directive := range file.Directives {
+			if directive.Key != javaconfig.JavaForwardAPI {
+				continue
+			}
+			parts := strings.Fields(directive.Value)
+			if len(parts) != 2 {
+				return nil, fmt.Errorf("%s in //%s: expected an export target name followed by a provider label", directive.Key, file.Pkg)
+			}
+			from, err := label.Parse(parts[0])
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid export target %q: %w", directive.Key, parts[0], err)
+			}
+			from = normalizeLabelPreference(from, record.config.RepoName, lbl)
+			exporter, found := jr.providerRules[from]
+			if !found || from.Repo != "" || from.Pkg != file.Pkg || kindSpecs[exporter.facts.kind].roles&roleExport == 0 {
+				return nil, fmt.Errorf("%s: %s must name a JVM export in //%s", directive.Key, from, file.Pkg)
+			}
+			to, err := label.Parse(parts[1])
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid provider label %q: %w", directive.Key, parts[1], err)
+			}
+			to = normalizeLabelPreference(to, record.config.RepoName, lbl)
+			// Scoped runs may not index other generators' providers outside this package.
+			if _, found := jr.providerRules[to]; to.Repo == "" && to.Pkg == file.Pkg && !found {
+				return nil, fmt.Errorf("%s: unknown JVM provider %s", directive.Key, to)
+			}
+			if from == to {
+				return nil, fmt.Errorf("%s: %s cannot re-export itself", directive.Key, from)
+			}
+			edges = append(edges, component.Edge{From: from, To: to, Kind: component.ReExport})
+		}
+	}
+	return edges, nil
+}
+
+func (jr *Resolver) subtreeExportEdges(registry provider.Registry) ([]component.Edge, error) {
+	roots := make(map[string]label.Label)
+	boundaries := make(map[string]bool)
+	for lbl, record := range jr.providerRules {
+		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) {
+			boundaries[lbl.Pkg] = true
+			if isSubtreeExport(record.config, record.file, record.rule) {
+				roots[lbl.Pkg] = lbl
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	ownerAt := func(directory string, sourceSet compilation.SourceSet) label.Label {
+		for {
+			if candidate, found := roots[directory]; found && jr.providerRules[candidate].facts.sourceSet == sourceSet {
+				return candidate
+			}
+			if directory == "" || boundaries[directory] {
+				return label.NoLabel
+			}
+			directory = path.Dir(directory)
+			if directory == "." {
+				directory = ""
+			}
+		}
+	}
+	owners := make(map[compilation.SourceSet]map[string]label.Label)
+	for _, set := range []compilation.SourceSet{productionSourceSet, supportSourceSet} {
+		owners[set] = make(map[string]label.Label)
+		packages := make(map[string]*java.Package)
+		dependencies := make(map[string][]string)
+		for from, record := range jr.providerRules {
+			if record.facts.sourceSet != set {
+				continue
+			}
+			for _, facts := range record.facts.sources {
+				directory := facts.Directory()
+				pkg := &java.Package{
+					Name:                     facts.PackageName(),
+					InternalClasses:          sorted_set.NewSortedSetFn(facts.InternalClasses(), types.ClassNameLess),
+					ImportedClasses:          sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
+					AmbiguousInternalClasses: sorted_set.NewSortedSetFn(facts.AmbiguousInternalClasses(), types.ClassNameLess),
+				}
+				if owner := ownerAt(directory, set); owner != label.NoLabel {
+					pkg.InternalAccessBoundary = owner.String()
+				}
+				packages[directory] = pkg
+				source := record
+				source.facts.sources = []compilation.SourceFacts{facts}
+				for _, dependency := range jr.inferProviderDependencies(registry, from, source) {
+					target := jr.providerRules[dependency]
+					if target.facts.sourceSet == set {
+						for _, owned := range target.facts.sources {
+							dependencies[directory] = append(dependencies[directory], owned.Directory())
+						}
+					}
+				}
+			}
+		}
+		graph, err := scc.NewWithDependencies(packages, dependencies)
+		if err != nil {
+			return nil, err
+		}
+		for _, group := range graph.Groups() {
+			owner := label.NoLabel
+			for _, directory := range group.Dirs {
+				if candidate := ownerAt(directory, set); candidate != label.NoLabel {
+					if owner != label.NoLabel && owner != candidate {
+						return nil, fmt.Errorf("SCC %v crosses java_export ownership boundaries %s and %s", group.Dirs, owner, candidate)
+					}
+					owner = candidate
+				}
+			}
+			for _, directory := range group.Dirs {
+				owners[set][directory] = owner
+			}
+		}
+	}
+	var edges []component.Edge
+	for lbl, record := range jr.providerRules {
+		additional := additionalExportKind(record.config, lbl.Pkg, record.rule.Kind())
+		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) || (!additional && !classifierFor(record.config).hasRole(record.rule.Kind(), roleSourceLibrary)) {
+			continue
+		}
+		owner := label.NoLabel
+		if additional {
+			owner = ownerAt(lbl.Pkg, record.facts.sourceSet)
+		}
+		for _, facts := range record.facts.sources {
+			candidate := owners[record.facts.sourceSet][facts.Directory()]
+			if candidate == label.NoLabel {
+				continue
+			}
+			if owner != label.NoLabel && owner != candidate {
+				return nil, fmt.Errorf("compilation %s spans java_export ownership boundaries %s and %s", lbl, owner, candidate)
+			}
+			owner = candidate
+		}
+		if owner != label.NoLabel {
+			edges = append(edges, component.Edge{From: owner, To: lbl, Kind: component.Containment}, component.Edge{From: owner, To: lbl, Kind: component.Export})
+		}
+	}
+	return edges, nil
 }
 
 func (jr *Resolver) providerInput(record providerRule, lbl label.Label) (provider.ProviderInput, label.Label, bool) {

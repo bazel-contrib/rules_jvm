@@ -148,6 +148,36 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 			}
 		}
 	}()
+	if len(cfg.AdditionalExportKinds()) > 0 {
+		// Read existing files after merging so retained attributes participate in ownership.
+		jr := l.Resolver
+		if file == nil {
+			file = rule.EmptyFile(filepath.Join(args.Dir, args.Config.DefaultBuildFileName()), args.Rel)
+		}
+		jr.additionalFiles = append(jr.additionalFiles, file)
+		jr.configs[args.Rel] = args.Config
+	}
+	if existing := subtreeExport(args.Config, args.Rel, args.File); existing != nil {
+		separateExportSources(args.File, existing)
+		transitionExistingLibraryKind(args.File, existing.Name(), "java_export", classifierFor(args.Config))
+		defer func() {
+			for _, generated := range res.Gen {
+				if generated.Name() == existing.Name() {
+					return
+				}
+			}
+			// Aggregates without local sources still participate in dependency resolution.
+			aggregate := rule.NewRule("java_export", existing.Name())
+			if cfg.TestOnly() {
+				aggregate.SetAttr("testonly", true)
+			}
+			if runtime := existing.Attr("runtime_deps"); runtime != nil {
+				aggregate.SetAttr("runtime_deps", runtime)
+			}
+			res.Gen = append(res.Gen, aggregate)
+			res.Imports = append(res.Imports, types.ResolveInput{})
+		}()
+	}
 
 	if cfg.GenerateProto() {
 		generateProtoLibraries(l, args, log, &res, cfg)
@@ -252,6 +282,13 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 		return res
 	}
 	libraryNames := plannedLibraryNames(cfg, plan)
+	if export := subtreeExport(args.Config, args.Rel, args.File); export != nil {
+		for id, name := range libraryNames {
+			if name == export.Name() {
+				libraryNames[id] = name + "-sources"
+			}
+		}
+	}
 	localDependencies := plannedDependencies(args.Config, plan, libraryNames)
 
 	allMains := sorted_set.NewSortedSetFn[types.ClassName]([]types.ClassName{}, types.ClassNameLess)
@@ -630,7 +667,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 		} else {
 			name := cfg.MapLibraryName(filepath.Base(args.Rel))
 			markStaleLibrariesForDeletion(args.File, &res, args.Config.RepoName, classifierFor(args.Config), func(r *rule.Rule) bool {
-				return r.Name() == name || (ruleIsTestOnly(r) && r.Name() == name+"-test-support")
+				return r.Name() == name || (subtreeExport(args.Config, args.Rel, args.File) != nil && r.Name() == name+"-sources") || (ruleIsTestOnly(r) && r.Name() == name+"-test-support")
 			})
 		}
 	}
@@ -1000,6 +1037,13 @@ func sourceFactAnnotations(facts compilation.SourceFacts) *sorted_set.SortedSet[
 }
 
 func (l *javaLang) collectRuntimeDeps(kind, name string, file *rule.File) *sorted_set.SortedSet[label.Label] {
+	if file != nil && kindSpecs[kind].roles&roleExport != 0 {
+		for _, existing := range file.Rules {
+			if existing.Name() == name {
+				clearGeneratedKotlinRuntime(existing)
+			}
+		}
+	}
 	return l.collectExistingLabelAttr(name, "runtime_deps", file)
 }
 
@@ -1412,6 +1456,52 @@ func generatedLibraryKind(file *rule.File, name, desiredKind string, kinds kindC
 	return desiredKind
 }
 
+func subtreeExport(c *config.Config, rel string, file *rule.File) *rule.Rule {
+	cfg := configFor(c, rel)
+	if file != nil && cfg != nil && cfg.ExtensionEnabled() {
+		for _, r := range file.Rules {
+			if r.Name() == cfg.MapLibraryName(filepath.Base(rel)) && classifierFor(c).hasRole(r.Kind(), roleExport) && !r.ShouldKeep() {
+				return r
+			}
+		}
+	}
+	return nil
+}
+
+// Gazelle passes unmapped rule copies to resolvers, so compare their target names.
+func isSubtreeExport(c *config.Config, file *rule.File, r *rule.Rule) bool {
+	export := subtreeExport(c, file.Pkg, file)
+	return export != nil && export.Name() == r.Name()
+}
+
+// Publication membership must not become a dependency of its own source compiler.
+func separateExportSources(file *rule.File, export *rule.Rule) {
+	if len(export.AttrStrings("srcs")) == 0 {
+		return
+	}
+	compiler := rule.NewRule(libraryKindForSources(export.AttrStrings("srcs")), export.Name()+"-sources")
+	for _, attr := range export.AttrKeys() {
+		switch attr {
+		case "name", "maven_coordinates", "manifest_entries", "deploy_env", "excluded_workspaces", "exclusions", "pom_template", "allowed_duplicate_names", "classifier_artifacts", "publish_maven_metadata", "javadocopts":
+			continue
+		}
+		compiler.SetAttr(attr, export.Attr(attr))
+		*compiler.AttrComments(attr) = *export.AttrComments(attr)
+		switch attr {
+		case "visibility", "testonly", "tags", "runtime_deps":
+		default:
+			export.DelAttr(attr)
+		}
+	}
+	compiler.Insert(file)
+	file.Sync()
+}
+
+func additionalExportKind(c *config.Config, pkg, kind string) bool {
+	cfg := configFor(c, pkg)
+	return cfg != nil && cfg.ExtensionEnabled() && classifierFor(c).matches(kind, cfg.AdditionalExportKinds()...)
+}
+
 // generateJavaLibraryArgs describes a single java_library target to generate. It groups
 // the many per-library attributes that would otherwise be positional arguments,
 // several of which share a type and so are easy to transpose by mistake.
@@ -1556,6 +1646,22 @@ func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 
 	if runtimeDeps.Len() > 0 {
 		r.SetAttr("runtime_deps", labelsToStrings(runtimeDeps.SortedSlice()))
+	}
+	if kinds.hasRole(args.LibraryKind, roleExport) && args.File != nil {
+		for _, existing := range args.File.Rules {
+			if existing.Name() != args.Name || existing.Attr("runtime_deps") == nil || keepsAttribute(existing, "runtime_deps") {
+				continue
+			}
+			// Resolution must retain conditional dependencies when adding stdlib.
+			runtime := existing.Attr("runtime_deps")
+			for _, dependency := range runtimeDeps.SortedSlice() {
+				if !hasUnconditionalLabel(runtime, dependency.String()) {
+					runtime = appendUnconditionalLabel(runtime, &bzl.StringExpr{Value: dependency.String()})
+				}
+			}
+			r.SetAttr("runtime_deps", runtime)
+			break
+		}
 	}
 
 	r.SetAttr("srcs", srcs)

@@ -72,11 +72,17 @@ const (
 	JavaAnnotationProcessorExtraImports = "java_annotation_processor_extra_imports"
 
 	// JavaResolveToJavaExports tells the code generator to favour resolving dependencies to java_exports where possible.
-	// If enabled, generated libraries will try to depend on java_exports targets that export a given package, instead of the underlying library.
+	// If enabled, generated libraries depend on owning publications or explicit API forwarders.
 	// This allows monorepos to closely match a traditional Gradle/Maven model where subprojects are published in jars.
 	// Can be either "true" or "false". Defaults to "true".
-	// Inherited by children packages, can only be set at the root of the repository.
+	// Inherited by child packages, which may override the value for their dependencies.
 	JavaResolveToJavaExports = "java_resolve_to_java_exports"
+
+	// JavaExportAdditionalKinds lists extra JVM library kinds eligible for subtree ownership.
+	JavaExportAdditionalKinds = "java_export_additional_kinds"
+
+	// JavaForwardAPI forwards a provider's own declarations through a publication.
+	JavaForwardAPI = "java_forward_api"
 
 	// JavaSourcesetRoot explicitly marks a directory as the root of a sourceset.
 	// This provides a clear override to the auto-detection algorithm.
@@ -140,25 +146,26 @@ func (c *Config) NewChild() *Config {
 		annotationProcessorExtraImports[key] = value.Clone()
 	}
 	return &Config{
-		parent:                 c,
-		extensionEnabled:       c.extensionEnabled,
-		isModuleRoot:           false,
-		generateProto:          c.generateProto,
-		generateProtoServices:  c.generateProtoServices,
-		generateBinary:         c.generateBinary,
-		generateResources:      c.generateResources,
-		resolveToJavaExports:   c.resolveToJavaExports,
-		kotlinEnabled:          c.kotlinEnabled,
-		mavenInstallFile:       c.mavenInstallFile,
-		mavenIndexFile:         c.mavenIndexFile,
-		moduleGranularity:      c.moduleGranularity,
-		repoRoot:               c.repoRoot,
-		testMode:               c.testMode,
-		customTestFileSuffixes: c.customTestFileSuffixes,
-		annotationToAttribute:  c.annotationToAttribute,
-		annotationToWrapper:    c.annotationToWrapper,
-		excludedArtifacts:      clonedExcludedArtifacts,
-		mavenRepositoryName:    c.mavenRepositoryName,
+		parent:                      c,
+		extensionEnabled:            c.extensionEnabled,
+		isModuleRoot:                false,
+		generateProto:               c.generateProto,
+		generateProtoServices:       c.generateProtoServices,
+		generateBinary:              c.generateBinary,
+		generateResources:           c.generateResources,
+		resolveToJavaExportsDefault: c.ResolveToJavaExports(),
+		additionalExportKinds:       c.additionalExportKinds,
+		kotlinEnabled:               c.kotlinEnabled,
+		mavenInstallFile:            c.mavenInstallFile,
+		mavenIndexFile:              c.mavenIndexFile,
+		moduleGranularity:           c.moduleGranularity,
+		repoRoot:                    c.repoRoot,
+		testMode:                    c.testMode,
+		customTestFileSuffixes:      c.customTestFileSuffixes,
+		annotationToAttribute:       c.annotationToAttribute,
+		annotationToWrapper:         c.annotationToWrapper,
+		excludedArtifacts:           clonedExcludedArtifacts,
+		mavenRepositoryName:         c.mavenRepositoryName,
 		annotationProcessorFullQualifiedClassToPluginClass: annotationProcessorFullQualifiedClassToPluginClass,
 		annotationProcessorExtraImports:                    annotationProcessorExtraImports,
 		libraryNamingConvention:                            c.libraryNamingConvention,
@@ -187,7 +194,9 @@ type Config struct {
 	generateProtoServices                              bool
 	generateBinary                                     bool
 	generateResources                                  bool
-	resolveToJavaExports                               *types.LateInit[bool]
+	resolveToJavaExportsDefault                        bool
+	resolveToJavaExports                               *bool
+	additionalExportKinds                              []string
 	kotlinEnabled                                      bool
 	mavenInstallFile                                   string
 	mavenIndexFile                                     string
@@ -216,24 +225,24 @@ type LoadInfo struct {
 // New creates a new Config.
 func New(repoRoot string) *Config {
 	return &Config{
-		extensionEnabled:       true,
-		isModuleRoot:           false,
-		generateProto:          true,
-		generateProtoServices:  true,
-		generateBinary:         true,
-		generateResources:      true,
-		resolveToJavaExports:   types.NewLateInit[bool](true),
-		kotlinEnabled:          true,
-		mavenInstallFile:       "maven_install.json",
-		mavenIndexFile:         "maven_index.json",
-		moduleGranularity:      "package",
-		repoRoot:               repoRoot,
-		testMode:               "suite",
-		customTestFileSuffixes: nil,
-		excludedArtifacts:      make(map[string]struct{}),
-		annotationToAttribute:  make(map[string]map[string]bzl.Expr),
-		annotationToWrapper:    make(map[string]string),
-		mavenRepositoryName:    "maven",
+		extensionEnabled:            true,
+		isModuleRoot:                false,
+		generateProto:               true,
+		generateProtoServices:       true,
+		generateBinary:              true,
+		generateResources:           true,
+		resolveToJavaExportsDefault: true,
+		kotlinEnabled:               true,
+		mavenInstallFile:            "maven_install.json",
+		mavenIndexFile:              "maven_index.json",
+		moduleGranularity:           "package",
+		repoRoot:                    repoRoot,
+		testMode:                    "suite",
+		customTestFileSuffixes:      nil,
+		excludedArtifacts:           make(map[string]struct{}),
+		annotationToAttribute:       make(map[string]map[string]bzl.Expr),
+		annotationToWrapper:         make(map[string]string),
+		mavenRepositoryName:         "maven",
 		annotationProcessorFullQualifiedClassToPluginClass: make(map[string]*sorted_set.SortedSet[types.ClassName]),
 		annotationProcessorExtraImports:                    make(map[string]*sorted_set.SortedSet[types.ClassName]),
 		sourcesetRoot:                                      "",
@@ -333,6 +342,10 @@ func (c *Config) SetMavenIndexFile(filename string) {
 func (c Config) ModuleGranularity() string {
 	return c.moduleGranularity
 }
+
+func (c Config) AdditionalExportKinds() []string { return c.additionalExportKinds }
+
+func (c *Config) SetAdditionalExportKinds(kinds []string) { c.additionalExportKinds = kinds }
 
 func (c *Config) SetModuleGranularity(granularity string) error {
 	if granularity != "module" && granularity != "package" && granularity != "scc" {
@@ -472,15 +485,21 @@ func (c *Config) AddAnnotationProcessorExtraImport(annotationClass types.ClassNa
 }
 
 func (c *Config) ResolveToJavaExports() bool {
-	return c.resolveToJavaExports.Value()
+	if c.resolveToJavaExports != nil {
+		return *c.resolveToJavaExports
+	}
+	return c.resolveToJavaExportsDefault
 }
 
 func (c *Config) CanSetResolveToJavaExports() bool {
-	return !c.resolveToJavaExports.IsInitialized()
+	return c.resolveToJavaExports == nil
 }
 
 func (c *Config) SetResolveToJavaExports(resolve bool) {
-	c.resolveToJavaExports.Initialize(resolve)
+	if c.resolveToJavaExports != nil {
+		panic("Trying to initialize resolveToJavaExports that's already initialized.")
+	}
+	c.resolveToJavaExports = &resolve
 }
 
 func (c *Config) SourcesetRoot() string {

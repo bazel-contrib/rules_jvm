@@ -1,0 +1,9 @@
+load("//libs/bazel/jvm:rules.bzl", "custom_java_library", "custom_kt_jvm_library")
+
+# gazelle:map_kind java_library custom_java_library //libs/bazel/jvm:rules.bzl
+# gazelle:map_kind kt_jvm_library custom_kt_jvm_library //libs/bazel/jvm:rules.bzl
+
+custom_java_library(
+    name = "mapped_library",
+    srcs = ["MappedLibrary.java"],
+)

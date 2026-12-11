@@ -1,0 +1,11 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "unused",
+    srcs = ["Unused.java"],
+    visibility = [
+        "//package/src/main/java:__pkg__",
+        "//package/src/main/java/unused:__pkg__",
+        "//package/src/main/java/uses:__pkg__",
+    ],
+)

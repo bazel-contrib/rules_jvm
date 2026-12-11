@@ -1,0 +1,10 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "spare",
+    srcs = ["Spare.java"],
+    visibility = [
+        "//package/src/main/java/nested:__pkg__",
+        "//package/src/main/java/nested/spare:__pkg__",
+    ],
+)

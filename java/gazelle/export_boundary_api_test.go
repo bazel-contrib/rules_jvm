@@ -18,6 +18,7 @@ import (
 func TestResolveToJavaExport(t *testing.T) {
 	tests := map[string]struct {
 		boundaryKind string
+		reexport     bool
 		kindMap      map[string]config.MappedKind
 		srcs         []string
 		computedSrcs bool
@@ -27,10 +28,12 @@ func TestResolveToJavaExport(t *testing.T) {
 	}{
 		"java export": {
 			boundaryKind: "java_export",
+			reexport:     true,
 			want:         label.New("", "", "boundary"),
 		},
 		"transitively mapped java export": {
 			boundaryKind: "custom_java_export",
+			reexport:     true,
 			kindMap: map[string]config.MappedKind{
 				"java_export":              {FromKind: "java_export", KindName: "intermediate_java_export"},
 				"intermediate_java_export": {FromKind: "intermediate_java_export", KindName: "custom_java_export"},
@@ -39,6 +42,7 @@ func TestResolveToJavaExport(t *testing.T) {
 		},
 		"java export before map application": {
 			boundaryKind: "java_export",
+			reexport:     true,
 			kindMap: map[string]config.MappedKind{
 				"java_export":              {FromKind: "java_export", KindName: "intermediate_java_export"},
 				"intermediate_java_export": {FromKind: "intermediate_java_export", KindName: "custom_java_export"},
@@ -47,6 +51,7 @@ func TestResolveToJavaExport(t *testing.T) {
 		},
 		"self-mapped java export": {
 			boundaryKind: "java_export",
+			reexport:     true,
 			kindMap: map[string]config.MappedKind{
 				"java_export": {FromKind: "java_export", KindName: "java_export"},
 			},
@@ -54,10 +59,12 @@ func TestResolveToJavaExport(t *testing.T) {
 		},
 		"source-less kotlin export": {
 			boundaryKind: "kt_jvm_export",
+			reexport:     true,
 			want:         label.New("", "", "boundary"),
 		},
 		"transitively mapped source-less kotlin export": {
 			boundaryKind: "custom_kt_jvm_export",
+			reexport:     true,
 			kindMap: map[string]config.MappedKind{
 				"kt_jvm_export":              {FromKind: "kt_jvm_export", KindName: "intermediate_kt_jvm_export"},
 				"intermediate_kt_jvm_export": {FromKind: "intermediate_kt_jvm_export", KindName: "custom_kt_jvm_export"},
@@ -66,6 +73,7 @@ func TestResolveToJavaExport(t *testing.T) {
 		},
 		"source-less kotlin export before map application": {
 			boundaryKind: "kt_jvm_export",
+			reexport:     true,
 			kindMap: map[string]config.MappedKind{
 				"kt_jvm_export":              {FromKind: "kt_jvm_export", KindName: "intermediate_kt_jvm_export"},
 				"intermediate_kt_jvm_export": {FromKind: "intermediate_kt_jvm_export", KindName: "custom_kt_jvm_export"},
@@ -85,8 +93,13 @@ func TestResolveToJavaExport(t *testing.T) {
 		"no export": {
 			want: label.New("", "", "dep_java_library"),
 		},
+		"ordinary export of generated provider": {
+			boundaryKind: "java_export",
+			want:         label.New("", "", "boundary"),
+		},
 		"resolution disabled": {
 			boundaryKind: "java_export",
+			reexport:     true,
 			disabled:     true,
 			want:         label.New("", "", "dep_java_library"),
 		},
@@ -108,13 +121,20 @@ func TestResolveToJavaExport(t *testing.T) {
 			queryConfig := c.Clone()
 
 			f := rule.EmptyFile("BUILD.bazel", "")
+			if tt.reexport {
+				f.Directives = []rule.Directive{{Key: javaconfig.JavaForwardAPI, Value: "boundary :dep_java_library"}}
+			}
 			if tt.boundaryKind != "" {
 				boundary := rule.NewRule(tt.boundaryKind, "boundary")
 				deps := []string{":dep_java_library"}
 				if tt.sameBoundary {
 					deps = append(deps, ":consumer_java_library")
 				}
-				boundary.SetAttr("deps", deps)
+				if tt.computedSrcs || len(tt.srcs) > 0 {
+					boundary.SetAttr("deps", deps)
+				} else {
+					boundary.SetAttr("exports", deps)
+				}
 				if tt.computedSrcs {
 					boundary.SetAttr("srcs", &bzl.CallExpr{X: &bzl.Ident{Name: "glob"}})
 				} else {

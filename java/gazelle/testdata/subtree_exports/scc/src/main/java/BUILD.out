@@ -1,0 +1,26 @@
+# gazelle:java_module_granularity scc
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_export(
+    name = "java",
+    maven_coordinates = "example:scc:1",
+    exports = [
+        ":unused",
+        ":uses",
+    ],
+)
+
+java_library(
+    name = "unused",
+    srcs = ["unused/Unused.java"],
+    visibility = ["//scc/src/main/java:__pkg__"],
+)
+
+java_library(
+    name = "uses",
+    srcs = ["uses/Uses.java"],
+    visibility = ["//scc/src/main/java:__pkg__"],
+    exports = ["//scc/src/main/java/nested"],
+    deps = ["//scc/src/main/java/nested"],
+)

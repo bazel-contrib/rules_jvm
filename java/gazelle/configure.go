@@ -143,6 +143,8 @@ func (jc *Configurer) KnownDirectives() []string {
 		javaconfig.JavaMavenRepositoryName,
 		javaconfig.JavaModuleGranularityDirective,
 		javaconfig.JavaResolveToJavaExports,
+		javaconfig.JavaExportAdditionalKinds,
+		javaconfig.JavaForwardAPI,
 		javaconfig.JavaSourcesetRoot,
 		javaconfig.JavaStripResourcesPrefix,
 		javaconfig.JavaTestFileSuffixes,
@@ -247,6 +249,9 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 			case javaconfig.MavenIndexFile:
 				cfg.SetMavenIndexFile(d.Value)
 
+			case javaconfig.JavaExportAdditionalKinds:
+				cfg.SetAdditionalExportKinds(strings.Fields(d.Value))
+
 			case javaconfig.JavaModuleGranularityDirective:
 				if err := cfg.SetModuleGranularity(d.Value); err != nil {
 					jc.lang.logger.Fatal().Err(err).Msgf("invalid value for directive %q", javaconfig.JavaModuleGranularityDirective)
@@ -322,12 +327,7 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 			case javaconfig.JavaResolveToJavaExports:
 				if !cfg.CanSetResolveToJavaExports() {
 					jc.lang.logger.Fatal().
-						Msgf("Detected multiple attempts to initialize directive %q. Please only initialize it once for the entire repository.",
-							javaconfig.JavaResolveToJavaExports)
-				}
-				if rel != "" {
-					jc.lang.logger.Fatal().
-						Msgf("Enabling or disabling directive %q must be done from the root of the repository.",
+						Msgf("Detected multiple attempts to initialize directive %q. Please only initialize it once per package.",
 							javaconfig.JavaResolveToJavaExports)
 				}
 				switch d.Value {

@@ -1,0 +1,7 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+
+java_export(
+    name = "unused_nested",
+    maven_coordinates = "example:package_unused_nested:1",
+    exports = ["//package/src/main/java/unused_nested/api"],
+)
