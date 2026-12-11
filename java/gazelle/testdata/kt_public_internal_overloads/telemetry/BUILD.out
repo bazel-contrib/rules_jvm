@@ -1,0 +1,24 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+# gazelle:java_module_granularity scc
+
+java_export(
+    name = "telemetry",
+    maven_coordinates = "example:telemetry:1",
+    exports = [":api"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+kt_jvm_library(
+    name = "api",
+    srcs = [
+        "api/Reporter.kt",
+        "overloaduser/OverloadUser.kt",
+        "user/User.kt",
+    ],
+    module_name = "telemetry",  # gazelle:generated module_name
+    visibility = ["//telemetry:__pkg__"],
+)

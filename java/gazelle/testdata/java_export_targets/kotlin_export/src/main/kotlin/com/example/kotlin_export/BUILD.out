@@ -1,0 +1,18 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+java_export(
+    name = "kotlin_export",
+    maven_coordinates = "com.example:kotlin_export:0.1",
+    exports = [":kotlin_export-sources"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+kt_jvm_library(
+    name = "kotlin_export-sources",
+    srcs = ["KotlinExport.kt"],
+    module_name = "kotlin_export",  # gazelle:generated module_name
+    visibility = ["//kotlin_export/src/main/kotlin/com/example/kotlin_export:__pkg__"],
+)

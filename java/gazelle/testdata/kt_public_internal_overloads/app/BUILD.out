@@ -1,0 +1,21 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+# gazelle:java_module_granularity scc
+
+java_export(
+    name = "app",
+    maven_coordinates = "example:app:1",
+    exports = [":client"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+kt_jvm_library(
+    name = "client",
+    srcs = ["client/App.kt"],
+    module_name = "app",  # gazelle:generated module_name
+    visibility = ["//app:__pkg__"],
+    deps = ["//telemetry"],
+)

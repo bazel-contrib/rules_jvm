@@ -1,2 +1,16 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+
 # gazelle:jvm_kotlin_enabled true
 # gazelle:java_module_granularity scc
+
+java_export(
+    name = "lib",
+    maven_coordinates = "com.example:lib:0.1",
+    exports = [
+        ":base",
+        ":cyclea",
+        ":secret",
+        ":solo",
+        ":user",
+    ],
+)

@@ -142,6 +142,14 @@ func (r *Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*ja
 		}
 		internalClasses.Add(*className)
 	}
+	ambiguousInternalClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	for _, ambiguous := range resp.GetAmbiguousInternalClasses() {
+		className, err := types.ParseClassName(ambiguous)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse ambiguous internal classes: %w", err)
+		}
+		ambiguousInternalClasses.Add(*className)
+	}
 	declaredClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 	for _, declared := range resp.GetDeclaredClasses() {
 		className, err := types.ParseClassName(declared)
@@ -171,5 +179,8 @@ func (r *Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*ja
 		Files:                                  sorted_set.NewSortedSet(in.Files),
 		TestPackage:                            java.IsTestPackage(in.Rel),
 		PerClassMetadata:                       perClassMetadata,
+
+		AmbiguousInternalClasses: ambiguousInternalClasses,
+		HasInternalDeclarations:  resp.GetHasInternalDeclarations(),
 	}, nil
 }

@@ -1,0 +1,10 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+kt_jvm_library(
+    name = "helpers",
+    testonly = True,
+    srcs = ["Fixtures.kt"],
+    plugins = ["//tools:moshi_ksp"],
+    visibility = ["//:__subpackages__"],
+    deps = ["@maven//:com_squareup_moshi_moshi"],
+)

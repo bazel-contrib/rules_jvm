@@ -81,6 +81,14 @@ message Package {
 
   // Explicit wildcard imports, including type and static imports, with the trailing ".*".
   repeated string wildcard_imports = 9;
+
+  // Internal names that also have a public declaration in the request's files. An import alone
+  // cannot establish internal access across distinct publication boundaries for these names.
+  repeated string ambiguous_internal_classes = 10;
+
+  // Whether the parsed files declare any Kotlin `internal` symbol at any nesting depth
+  // (including constructors, members, property accessors, and nested types).
+  bool has_internal_declarations = 11;
 }
 
 message PerClassMetadata {

@@ -78,7 +78,6 @@ go_test(
     embed = [":gazelle"],
     deps = [
         "//java/gazelle/javaconfig",
-        "//java/gazelle/private/compilation",
         "@com_github_bazelbuild_buildtools//build",
         "@gazelle//rule",
     ],
@@ -90,7 +89,40 @@ go_test(
     srcs = ["source_classification_test.go"],
     embed = [":gazelle"],
     deps = [
+        "//java/gazelle/private/component",
         "@com_github_bazelbuild_buildtools//build",
+        "@gazelle//label",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
+    name = "compilation_plan_test",
+    size = "small",
+    srcs = ["compilation_plan_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/java",
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//language",
+        "@gazelle//resolve",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
+    name = "module_name_test",
+    size = "small",
+    srcs = ["module_name_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "@gazelle//config",
+        "@gazelle//label",
         "@gazelle//rule",
     ],
 )
@@ -111,6 +143,25 @@ go_test(
 )
 
 go_test(
+    name = "provider_graph_test",
+    size = "small",
+    srcs = ["provider_graph_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
+        "//java/gazelle/private/maven",
+        "//java/gazelle/private/provider",
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//resolve",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
     name = "provider_preflight_test",
     size = "small",
     srcs = ["provider_preflight_test.go"],
@@ -123,6 +174,27 @@ go_test(
         "@com_github_rs_zerolog//:zerolog",
         "@gazelle//config",
         "@gazelle//label",
+        "@gazelle//resolve",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
+    name = "provider_projection_test",
+    size = "small",
+    srcs = ["provider_projection_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
+        "//java/gazelle/private/maven",
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+        "@com_github_rs_zerolog//:zerolog",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//language",
+        "@gazelle//merger",
         "@gazelle//resolve",
         "@gazelle//rule",
     ],
@@ -148,11 +220,6 @@ go_test(
     size = "small",
     srcs = ["lang_test.go"],
     embed = [":gazelle"],
-    deps = [
-        "//java/gazelle/javaconfig",
-        "@gazelle//config",
-        "@gazelle//rule",
-    ],
 )
 
 go_test(
@@ -177,15 +244,19 @@ go_test(
     name = "gazelle_test",
     size = "medium",
     srcs = [
+        "compilation_plan_test.go",
         "configure_batch_test.go",
         "configure_test.go",
         "export_boundary_api_test.go",
         "generate_test.go",
         "lang_test.go",
         "maven_prefix_fallback_test.go",
+        "module_name_test.go",
         "outer_class_override_test.go",
         "provider_facts_test.go",
+        "provider_graph_test.go",
         "provider_preflight_test.go",
+        "provider_projection_test.go",
         "provider_selection_test.go",
         "resolve_directives_test.go",
         "resolve_split_test.go",
@@ -201,6 +272,7 @@ go_test(
         "//java/gazelle/private/java",
         "//java/gazelle/private/javaparser",
         "//java/gazelle/private/maven",
+        "//java/gazelle/private/provider",
         "//java/gazelle/private/sorted_set",
         "//java/gazelle/private/types",
         "@com_github_bazelbuild_buildtools//build",

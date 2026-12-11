@@ -673,6 +673,23 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 	}
 
 	for i := 0; i < len(res.Gen); i++ {
+		r := res.Gen[i]
+		if classifierFor(args.Config).hasRole(res.Gen[i].Kind(), roleKotlin) {
+			copyExistingModuleName(args.File, res.Gen[i], cfg)
+			if export := subtreeExport(args.Config, args.Rel, args.File); export != nil && r.Name() == export.Name()+"-sources" && r.Attr("module_name") == nil && r.Attr("associates") == nil {
+				record := providerRule{rule: export, config: args.Config, facts: generatedProviderFacts{kind: semanticKind(args.Config, export)}}
+				if seed := kotlinSeed(record, label.New("", args.Rel, r.Name())); seed.Name != "" {
+					setGeneratedModuleName(r, args.File, seed.Name)
+				}
+			}
+		}
+		isTestRule := isTestRuleKind(args.Config, cfg, res.Gen[i].Kind())
+		if isTestRule && ruleHasKotlinSources(res.Gen[i]) {
+			copyExistingModuleName(args.File, res.Gen[i], cfg)
+		}
+		if classifierFor(args.Config).hasRole(res.Gen[i].Kind(), roleKotlin) || isTestRule || ruleIsTestOnly(res.Gen[i]) {
+			copyExistingAssociates(args.File, res.Gen[i])
+		}
 		log.Debug().Fields(map[string]interface{}{
 			"idx":     i,
 			"rule":    fmt.Sprintf("%#v", res.Gen[i]),

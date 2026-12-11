@@ -1,0 +1,12 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_test")
+
+kt_jvm_test(
+    name = "ModelTest",
+    srcs = ["ModelTest.kt"],
+    plugins = ["//tools:moshi_ksp"],
+    test_class = "example.tests.ModelTest",
+    deps = [
+        "@maven//:com_squareup_moshi_moshi",
+        "@maven//:junit_junit",
+    ],
+)

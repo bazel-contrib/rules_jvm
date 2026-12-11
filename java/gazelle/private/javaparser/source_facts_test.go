@@ -100,6 +100,7 @@ func TestSourceFactsFromParserPreservesDependenciesAlongsideWildcardImports(t *t
 		runner := Runner{logger: zerolog.Nop(), rpc: &sourceFactsTestClient{response: &pb.Package{
 			Name: "consumer", ImportedClasses: []string{"shared.function"},
 			ImportedPackagesWithoutSpecificClasses: []string{"shared"}, WildcardImports: wildcards,
+			HasInternalDeclarations: true,
 		}}}
 		pkg, err := runner.ParsePackage(context.Background(), &ParsePackageRequest{Rel: "src/consumer", Files: []string{"Consumer.kt"}})
 		if err != nil {
@@ -112,6 +113,9 @@ func TestSourceFactsFromParserPreservesDependenciesAlongsideWildcardImports(t *t
 			continue
 		}
 		assertFactClasses(t, "imports", facts.ImportedClasses(), "shared.function")
+		if !facts.HasInternalDeclarations() {
+			t.Error("HasInternalDeclarations() = false, want true")
+		}
 		if got, want := facts.ImportedPackages(), []types.PackageName{types.NewPackageName("shared")}; !reflect.DeepEqual(got, want) {
 			t.Errorf("ImportedPackages() = %v, want %v", got, want)
 		}

@@ -209,6 +209,8 @@ func mergePackageMetadata(a, b *pb.Package) *pb.Package {
 		Mains:                                  unionStrings(a.Mains, b.Mains),
 		ExportedClasses:                        unionStrings(a.ExportedClasses, b.ExportedClasses),
 		InternalClasses:                        unionStrings(a.InternalClasses, b.InternalClasses),
+		AmbiguousInternalClasses:               unionStrings(a.AmbiguousInternalClasses, b.AmbiguousInternalClasses),
+		HasInternalDeclarations:                a.GetHasInternalDeclarations() || b.GetHasInternalDeclarations(),
 		DeclaredClasses:                        unionStrings(a.DeclaredClasses, b.DeclaredClasses),
 		PerClassMetadata:                       make(map[string]*pb.PerClassMetadata),
 	}

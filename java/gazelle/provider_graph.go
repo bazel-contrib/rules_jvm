@@ -1,6 +1,8 @@
 package gazelle
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"path"
 	"slices"
@@ -46,10 +48,17 @@ func (jr *Resolver) nativeExportSourceLibrary(record providerRule, from label.La
 func kotlinSeed(record providerRule, compiler label.Label) provider.ModuleNameSeed {
 	r := record.rule
 	if name := r.AttrString("module_name"); name != "" {
-		return provider.ModuleNameSeed{Name: name, Provenance: "explicit"}
+		provenance := "explicit"
+		if generatedModuleName(r) {
+			provenance = "generated"
+		}
+		return provider.ModuleNameSeed{Name: name, Provenance: provenance}
 	}
 	pc := configFor(record.config, compiler.Pkg)
 	if pc != nil {
+		if name := pc.KotlinModuleName(); name != "" {
+			return provider.ModuleNameSeed{Name: name, Provenance: "configured"}
+		}
 		if pc.ModuleGranularity() == "scc" {
 			return provider.ModuleNameSeed{Name: strings.ReplaceAll(compiler.Pkg, "/", "_"), Provenance: "scc"}
 		}
@@ -77,6 +86,9 @@ func defaultKotlinModuleName(lbl label.Label) string {
 
 func kotlinModuleID(pc *javaconfig.Config, lbl label.Label) provider.KotlinIdentity {
 	if pc != nil {
+		if name := pc.KotlinModuleName(); name != "" {
+			return provider.KotlinIdentity("configured:" + name)
+		}
 		if gran := pc.ModuleGranularity(); gran == "scc" || gran == "module" {
 			root := lbl.Pkg
 			if pc.SourcesetRoot() != "" {
@@ -86,6 +98,15 @@ func kotlinModuleID(pc *javaconfig.Config, lbl label.Label) provider.KotlinIdent
 		}
 	}
 	return provider.KotlinIdentity("target:" + lbl.String())
+}
+
+// kotlinModuleInfo records the computed Kotlin module identity, effective
+// KtJvmInfo.module_name, and whether a generated module_name should be emitted.
+type kotlinModuleInfo struct {
+	moduleID            provider.KotlinIdentity
+	effectiveModuleName string
+	emitModuleName      bool
+	conflict            error
 }
 
 func literalMavenCoordinates(r *rule.Rule) (string, bool) {
@@ -108,6 +129,8 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 	}
 	jr.inferredProviderDependencies, jr.providerPublications, jr.forwardedAPIs = nil, nil, nil
 	jr.kotlinPublicationDeps = nil
+	jr.kotlinModules = nil
+	jr.kotlinModuleIterations = 0
 	jr.loadFixerTables = nil
 	for _, file := range jr.additionalFiles {
 		cfg := jr.configs[file.Pkg]
@@ -249,6 +272,14 @@ func (jr *Resolver) ensureProviders(c *config.Config) {
 		jr.providersFailed = true
 		return
 	}
+	kotlinModules, err := jr.computeKotlinModules(c, labels)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("could not compute Kotlin module state")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+	jr.kotlinModules = kotlinModules
 }
 
 func (jr *Resolver) forwardAPIEdges(labels []label.Label) ([]component.Edge, error) {
@@ -291,113 +322,6 @@ func (jr *Resolver) forwardAPIEdges(labels []label.Label) ([]component.Edge, err
 				return nil, fmt.Errorf("%s: %s cannot re-export itself", directive.Key, from)
 			}
 			edges = append(edges, component.Edge{From: from, To: to, Kind: component.ReExport})
-		}
-	}
-	return edges, nil
-}
-
-func (jr *Resolver) subtreeExportEdges(registry provider.Registry) ([]component.Edge, error) {
-	roots := make(map[string]label.Label)
-	boundaries := make(map[string]bool)
-	for lbl, record := range jr.providerRules {
-		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) {
-			boundaries[lbl.Pkg] = true
-			if isSubtreeExport(record.config, record.file, record.rule) {
-				roots[lbl.Pkg] = lbl
-			}
-		}
-	}
-	if len(roots) == 0 {
-		return nil, nil
-	}
-	ownerAt := func(directory string, sourceSet compilation.SourceSet) label.Label {
-		for {
-			if candidate, found := roots[directory]; found && jr.providerRules[candidate].facts.sourceSet == sourceSet {
-				return candidate
-			}
-			if directory == "" || boundaries[directory] {
-				return label.NoLabel
-			}
-			directory = path.Dir(directory)
-			if directory == "." {
-				directory = ""
-			}
-		}
-	}
-	owners := make(map[compilation.SourceSet]map[string]label.Label)
-	for _, set := range []compilation.SourceSet{productionSourceSet, supportSourceSet} {
-		owners[set] = make(map[string]label.Label)
-		packages := make(map[string]*java.Package)
-		dependencies := make(map[string][]string)
-		for from, record := range jr.providerRules {
-			if record.facts.sourceSet != set {
-				continue
-			}
-			for _, facts := range record.facts.sources {
-				directory := facts.Directory()
-				pkg := &java.Package{
-					Name:                     facts.PackageName(),
-					InternalClasses:          sorted_set.NewSortedSetFn(facts.InternalClasses(), types.ClassNameLess),
-					ImportedClasses:          sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
-					AmbiguousInternalClasses: sorted_set.NewSortedSetFn(facts.AmbiguousInternalClasses(), types.ClassNameLess),
-				}
-				if owner := ownerAt(directory, set); owner != label.NoLabel {
-					pkg.InternalAccessBoundary = owner.String()
-				}
-				packages[directory] = pkg
-				source := record
-				source.facts.sources = []compilation.SourceFacts{facts}
-				for _, dependency := range jr.inferProviderDependencies(registry, from, source) {
-					target := jr.providerRules[dependency]
-					if target.facts.sourceSet == set {
-						for _, owned := range target.facts.sources {
-							dependencies[directory] = append(dependencies[directory], owned.Directory())
-						}
-					}
-				}
-			}
-		}
-		graph, err := scc.NewWithDependencies(packages, dependencies)
-		if err != nil {
-			return nil, err
-		}
-		for _, group := range graph.Groups() {
-			owner := label.NoLabel
-			for _, directory := range group.Dirs {
-				if candidate := ownerAt(directory, set); candidate != label.NoLabel {
-					if owner != label.NoLabel && owner != candidate {
-						return nil, fmt.Errorf("SCC %v crosses java_export ownership boundaries %s and %s", group.Dirs, owner, candidate)
-					}
-					owner = candidate
-				}
-			}
-			for _, directory := range group.Dirs {
-				owners[set][directory] = owner
-			}
-		}
-	}
-	var edges []component.Edge
-	for lbl, record := range jr.providerRules {
-		additional := additionalExportKind(record.config, lbl.Pkg, record.rule.Kind())
-		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) || (!additional && !classifierFor(record.config).hasRole(record.rule.Kind(), roleSourceLibrary)) {
-			continue
-		}
-		owner := label.NoLabel
-		if additional {
-			owner = ownerAt(lbl.Pkg, record.facts.sourceSet)
-		}
-		for _, facts := range record.facts.sources {
-			candidate := owners[record.facts.sourceSet][facts.Directory()]
-			if candidate == label.NoLabel {
-				continue
-			}
-			if owner != label.NoLabel && owner != candidate {
-				return nil, fmt.Errorf("compilation %s spans java_export ownership boundaries %s and %s", lbl, owner, candidate)
-			}
-			owner = candidate
-		}
-		if owner != label.NoLabel {
-			edges = append(edges, component.Edge{From: owner, To: lbl, Kind: component.Containment}, component.Edge{From: owner, To: lbl, Kind: component.Export})
 		}
 	}
 	return edges, nil
@@ -474,6 +398,495 @@ func (jr *Resolver) providerInput(record providerRule, lbl label.Label) (provide
 	return input, compiler, nativeExport
 }
 
+func (jr *Resolver) owningExportArtifactID(lbl label.Label) (string, bool) {
+	if record, ok := jr.providerRules[lbl]; ok && kindSpecs[record.facts.kind].roles&roleExport != 0 {
+		if coords, ok := literalMavenCoordinates(record.rule); ok {
+			return strings.Split(coords, ":")[1], true
+		}
+	}
+	if jr.components != nil {
+		if boundary, ok := jr.components.BoundaryForMember(lbl); ok {
+			if owner, exists := jr.providerRules[boundary]; exists {
+				if coords, ok := literalMavenCoordinates(owner.rule); ok {
+					return strings.Split(coords, ":")[1], true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func existingRuleAssociates(r *rule.Rule, repoName string, from label.Label) []label.Label {
+	var assoc []label.Label
+	for _, attr := range []string{"associates", "kotlin_associates"} {
+		for _, to := range ruleLabelAttrs(r, attr, from) {
+			assoc = appendLabelOnce(assoc, normalizeLabelPreference(to, repoName, from))
+		}
+	}
+	slices.SortFunc(assoc, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
+	return assoc
+}
+
+func retainedRuleAssociates(r *rule.Rule, repoName string, from label.Label) []label.Label {
+	var assoc []label.Label
+	for _, raw := range r.AttrStrings("kotlin_associates") {
+		if parsed, err := label.Parse(raw); err == nil {
+			assoc = appendLabelOnce(assoc, normalizeLabelPreference(parsed, repoName, from))
+		}
+	}
+	kept, _ := keptKotlinAssociates(r)
+	for _, raw := range kept {
+		if parsed, err := label.Parse(raw); err == nil {
+			assoc = appendLabelOnce(assoc, normalizeLabelPreference(parsed, repoName, from))
+		}
+	}
+	slices.SortFunc(assoc, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
+	return assoc
+}
+
+func (jr *Resolver) managesResolveAttr(record providerRule, attr string) bool {
+	if record.facts.kind != "" {
+		if spec, ok := kindSpecs[record.facts.kind]; ok {
+			return spec.info.ResolveAttrs[attr]
+		}
+	}
+	if spec, ok := kindSpecs[record.rule.Kind()]; ok {
+		return spec.info.ResolveAttrs[attr]
+	}
+	return false
+}
+
+func (jr *Resolver) managesAssociatesAttr(record providerRule) bool {
+	return jr.managesResolveAttr(record, "associates")
+}
+
+func (jr *Resolver) canEmitKotlinModuleName(record providerRule, pc *javaconfig.Config, requireManaged bool) bool {
+	r := record.rule
+	if r.ShouldKeep() || !ruleHasKotlinSources(r) || (requireManaged && !isManagedKotlinRule(r)) {
+		return false
+	}
+	if !isKotlinLibrary(record.config, r.Kind()) {
+		return false
+	}
+	if !jr.managesResolveAttr(record, "module_name") || keepsAttribute(r, "module_name") {
+		return false
+	}
+	if name := r.AttrString("module_name"); name != "" && !generatedModuleName(r) {
+		return false
+	}
+	if len(r.AttrStrings("kotlin_associates")) > 0 {
+		return false
+	}
+	if kept, _ := keptKotlinAssociates(r); len(kept) > 0 {
+		return false
+	}
+	isTestRule := isTestRuleKind(record.config, pc, r.Kind()) || ruleIsTestOnly(r)
+	return !isTestOrFixtureRole(pc, r, isTestRule)
+}
+
+func isManagedKotlinRule(r *rule.Rule) bool {
+	if r.ShouldKeep() || !ruleHasKotlinSources(r) {
+		return false
+	}
+	return r.PrivateAttr(providerImportsKey) != nil ||
+		r.PrivateAttr(providerFactsKey) != nil ||
+		r.PrivateAttr(testPackagesKey) != nil
+}
+
+func kotlinRulePackages(record providerRule) []types.PackageName {
+	r := record.rule
+	if resolveInput, ok := r.PrivateAttr(providerImportsKey).(types.ResolveInput); ok && resolveInput.PackageNames != nil {
+		return resolveInput.PackageNames.SortedSlice()
+	}
+	pkgs := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
+	if rawPkgs, ok := r.PrivateAttr(packagesKey).([]types.ResolvableJavaPackage); ok {
+		for _, pkg := range rawPkgs {
+			pkgs.Add(pkg.PackageName())
+		}
+	}
+	if rawPkgs, ok := r.PrivateAttr(testPackagesKey).([]types.PackageName); ok {
+		for _, pkg := range rawPkgs {
+			pkgs.Add(pkg)
+		}
+	}
+	for _, source := range record.facts.sources {
+		pkgs.Add(source.PackageName())
+	}
+	return pkgs.SortedSlice()
+}
+
+func kotlinModulesEqual(a, b map[label.Label]kotlinModuleInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va.moduleID != vb.moduleID || va.effectiveModuleName != vb.effectiveModuleName || va.emitModuleName != vb.emitModuleName {
+			return false
+		}
+		if (va.conflict == nil) != (vb.conflict == nil) || (va.conflict != nil && va.conflict.Error() != vb.conflict.Error()) {
+			return false
+		}
+	}
+	return true
+}
+
+func labelSliceMapsEqual(a, b map[label.Label][]label.Label) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if !slices.Equal(va, b[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func kotlinModuleStateDigest(allLabels []label.Label, modules map[label.Label]kotlinModuleInfo, associates map[label.Label][]label.Label) [sha256.Size]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeUint64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(buf[:], v)
+		h.Write(buf[:])
+	}
+	writeString := func(s string) {
+		writeUint64(uint64(len(s)))
+		h.Write([]byte(s))
+	}
+	writeBool := func(v bool) {
+		if v {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+
+	writeUint64(uint64(len(allLabels)))
+	for _, lbl := range allLabels {
+		writeString(lbl.String())
+		info, hasInfo := modules[lbl]
+		writeBool(hasInfo)
+		if hasInfo {
+			writeString(string(info.moduleID))
+			writeString(info.effectiveModuleName)
+			writeBool(info.emitModuleName)
+			writeBool(info.conflict != nil)
+			if info.conflict != nil {
+				writeString(info.conflict.Error())
+			}
+		}
+		assoc, hasAssoc := associates[lbl]
+		writeBool(hasAssoc)
+		if hasAssoc {
+			writeUint64(uint64(len(assoc)))
+			for _, friend := range assoc {
+				writeString(friend.String())
+			}
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func (jr *Resolver) computeKotlinModules(c *config.Config, labels []label.Label) (map[label.Label]kotlinModuleInfo, error) {
+	rules := make(map[label.Label]providerRule, len(labels)+len(jr.kotlinConsumers))
+	allLabels := make([]label.Label, 0, len(labels)+len(jr.kotlinConsumers))
+	for _, lbl := range labels {
+		rules[lbl] = jr.providerRules[lbl]
+		allLabels = append(allLabels, lbl)
+	}
+	for lbl, record := range jr.kotlinConsumers {
+		if _, exists := rules[lbl]; !exists {
+			rules[lbl] = record
+			allLabels = append(allLabels, lbl)
+		}
+	}
+	slices.SortFunc(allLabels, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
+
+	managed := make(map[label.Label]bool, len(allLabels))
+	unmanagedAssociates := make(map[label.Label][]label.Label)
+	for _, lbl := range allLabels {
+		record := rules[lbl]
+		r := record.rule
+		if isManagedKotlinRule(r) && (jr.managesAssociatesAttr(record) || r.Attr("associates") == nil) {
+			managed[lbl] = true
+			continue
+		}
+		if assoc := existingRuleAssociates(r, c.RepoName, lbl); len(assoc) > 0 {
+			unmanagedAssociates[lbl] = assoc
+		}
+	}
+
+	retainedModuleName := func(record providerRule) (string, bool) {
+		r := record.rule
+		name := r.AttrString("module_name")
+		if name == "" {
+			return "", false
+		}
+		if !isManagedKotlinRule(r) || !generatedModuleName(r) || keepsAttribute(r, "module_name") || r.ShouldKeep() || !jr.managesResolveAttr(record, "module_name") {
+			return name, true
+		}
+		return "", false
+	}
+
+	resolveModules := func(associates map[label.Label][]label.Label, hasFriendConsumer map[label.Label]bool) map[label.Label]kotlinModuleInfo {
+		resolved := make(map[label.Label]string, len(allLabels))
+		conflicts := make(map[label.Label]error)
+		visiting := make(map[label.Label]bool)
+
+		var resolveEffective func(lbl label.Label) (string, error)
+		resolveEffective = func(lbl label.Label) (string, error) {
+			if err, hasErr := conflicts[lbl]; hasErr {
+				return "", err
+			}
+			if name, done := resolved[lbl]; done {
+				return name, nil
+			}
+			if visiting[lbl] {
+				return defaultKotlinModuleName(lbl), nil
+			}
+			record, exists := rules[lbl]
+			if !exists {
+				return defaultKotlinModuleName(lbl), nil
+			}
+			visiting[lbl] = true
+			defer delete(visiting, lbl)
+
+			if name, retained := retainedModuleName(record); retained {
+				resolved[lbl] = name
+				return name, nil
+			}
+			if assocs := associates[lbl]; len(assocs) > 0 {
+				var inherited string
+				for _, assoc := range assocs {
+					name, err := resolveEffective(assoc)
+					if err != nil {
+						conflicts[lbl] = err
+						return "", err
+					}
+					if inherited == "" {
+						inherited = name
+					} else if name != "" && name != inherited {
+						err := fmt.Errorf("kotlin target %s has associates with conflicting module names: %q and %q", lbl, inherited, name)
+						conflicts[lbl] = err
+						return "", err
+					}
+				}
+				resolved[lbl] = inherited
+				return inherited, nil
+			}
+			var pc *javaconfig.Config
+			if cfgs, ok := record.config.Exts[languageName].(javaconfig.Configs); ok {
+				pc = cfgs[lbl.Pkg]
+			}
+			canUseConfiguredModuleName := jr.canEmitKotlinModuleName(record, pc, false)
+			if canUseConfiguredModuleName && pc != nil && pc.KotlinModuleName() != "" {
+				name := pc.KotlinModuleName()
+				resolved[lbl] = name
+				return name, nil
+			}
+			artifactID, hasArtifact := jr.owningExportArtifactID(lbl)
+			if canUseConfiguredModuleName && pc != nil && pc.ModuleGranularity() == "scc" {
+				name := strings.ReplaceAll(lbl.Pkg, "/", "_")
+				if hasArtifact {
+					name = artifactID
+				}
+				resolved[lbl] = name
+				return name, nil
+			}
+			if hasArtifact && hasFriendConsumer[lbl] && jr.canEmitKotlinModuleName(record, pc, true) {
+				if p, ok := jr.components.Provider(lbl); ok && p.HasInternalDeclarations() {
+					resolved[lbl] = artifactID
+					return artifactID, nil
+				}
+			}
+			name := defaultKotlinModuleName(lbl)
+			resolved[lbl] = name
+			return name, nil
+		}
+
+		modules := make(map[label.Label]kotlinModuleInfo, len(allLabels))
+		for _, lbl := range allLabels {
+			record := rules[lbl]
+			var pc *javaconfig.Config
+			if cfgs, ok := record.config.Exts[languageName].(javaconfig.Configs); ok {
+				pc = cfgs[lbl.Pkg]
+			}
+			eff, err := resolveEffective(lbl)
+			_, retained := retainedModuleName(record)
+			emit := false
+			if err == nil && !retained && len(associates[lbl]) == 0 {
+				if pc != nil && (pc.ModuleGranularity() == "scc" || pc.KotlinModuleName() != "") && jr.canEmitKotlinModuleName(record, pc, false) {
+					emit = true
+				} else if _, hasArtifact := jr.owningExportArtifactID(lbl); hasArtifact && hasFriendConsumer[lbl] && jr.canEmitKotlinModuleName(record, pc, true) {
+					if p, ok := jr.components.Provider(lbl); ok && p.HasInternalDeclarations() {
+						emit = true
+					}
+				}
+			}
+			modules[lbl] = kotlinModuleInfo{
+				moduleID:            kotlinModuleID(pc, lbl),
+				effectiveModuleName: eff,
+				emitModuleName:      emit,
+				conflict:            err,
+			}
+		}
+		return modules
+	}
+
+	var registry provider.Registry
+	hasRegistry := jr.components != nil
+	if hasRegistry {
+		registry = jr.components.Registry()
+	}
+
+	type managedPlanInputs struct {
+		configs    javaconfig.Configs
+		isTestRule bool
+		pkgs       []types.PackageName
+		deps       []string
+	}
+	planInputs := make(map[label.Label]managedPlanInputs, len(managed))
+	for _, lbl := range allLabels {
+		if !managed[lbl] {
+			continue
+		}
+		record := rules[lbl]
+		configs, _ := record.config.Exts[languageName].(javaconfig.Configs)
+		pc := configs[lbl.Pkg]
+		isTestRule := isTestRuleKind(record.config, pc, record.rule.Kind()) || ruleIsTestOnly(record.rule)
+		pkgs := kotlinRulePackages(record)
+		deps := jr.inferKotlinFriendDeps(registry, hasRegistry, lbl, record, pkgs, isTestRule)
+		planInputs[lbl] = managedPlanInputs{
+			configs:    configs,
+			isTestRule: isTestRule,
+			pkgs:       pkgs,
+			deps:       deps,
+		}
+	}
+
+	associates := make(map[label.Label][]label.Label, len(unmanagedAssociates)+len(managed))
+	hasFriendConsumer := make(map[label.Label]bool)
+	for lbl, assoc := range unmanagedAssociates {
+		associates[lbl] = assoc
+		for _, friend := range assoc {
+			hasFriendConsumer[friend] = true
+		}
+	}
+	for _, lbl := range allLabels {
+		if !managed[lbl] {
+			continue
+		}
+		if assoc := retainedRuleAssociates(rules[lbl].rule, c.RepoName, lbl); len(assoc) > 0 {
+			associates[lbl] = assoc
+			for _, friend := range assoc {
+				hasFriendConsumer[friend] = true
+			}
+		}
+	}
+	if len(managed) == 0 {
+		return resolveModules(associates, hasFriendConsumer), nil
+	}
+	// Seed shared-publication targets that can actually emit a generated
+	// module_name with their artifact module name on the initial planning pass
+	// (with retained kotlin_associates / # keep associates already seeded above
+	// so inherited module names resolve before pruning) so a test or fixture
+	// referencing multiple sibling libraries under the same export does not hit
+	// a spurious multi-module conflict before those friend edges are discovered.
+	// Targets without an actual friend consumer drop back to their default
+	// module name on the first real resolution step.
+	bootstrapHasFriendConsumer := make(map[label.Label]bool, len(allLabels))
+	for _, lbl := range allLabels {
+		record := rules[lbl]
+		pc := configFor(record.config, lbl.Pkg)
+		if hasFriendConsumer[lbl] || jr.canEmitKotlinModuleName(record, pc, true) {
+			bootstrapHasFriendConsumer[lbl] = true
+		}
+	}
+	modules := resolveModules(associates, bootstrapHasFriendConsumer)
+
+	packageLookupFor := func(from label.Label) func(types.PackageName) []resolve.FindResult {
+		if !hasRegistry {
+			return nil
+		}
+		return func(pkg types.PackageName) []resolve.FindResult {
+			var matches []resolve.FindResult
+			for _, p := range registry.ProvidersForPackage(pkg) {
+				if p.Label() == from || p.SourceSet() != productionSourceSet {
+					continue
+				}
+				matches = append(matches, resolve.FindResult{Label: p.Label()})
+			}
+			return matches
+		}
+	}
+
+	maxIterations := len(allLabels) + 2
+	seenStates := map[[sha256.Size]byte]int{
+		kotlinModuleStateDigest(allLabels, modules, associates): 0,
+	}
+	for iter := 1; iter <= maxIterations; iter++ {
+		nextAssociates := make(map[label.Label][]label.Label, len(unmanagedAssociates)+len(managed))
+		nextHasFriendConsumer := make(map[label.Label]bool)
+		for lbl, assoc := range unmanagedAssociates {
+			nextAssociates[lbl] = assoc
+			for _, friend := range assoc {
+				nextHasFriendConsumer[friend] = true
+			}
+		}
+		for _, lbl := range allLabels {
+			if !managed[lbl] {
+				continue
+			}
+			record := rules[lbl]
+			in := planInputs[lbl]
+			plan := jr.planKotlinAssociates(kotlinFriendPlanInput{
+				config:        record.config,
+				configs:       in.configs,
+				rule:          record.rule,
+				from:          lbl,
+				isTestRule:    in.isTestRule,
+				deps:          in.deps,
+				packages:      in.pkgs,
+				packageLookup: packageLookupFor(lbl),
+				modules:       modules,
+			})
+			if !plan.multiModuleConflict && len(plan.plannedFriends) > 0 {
+				nextAssociates[lbl] = plan.plannedFriends
+				for _, friend := range plan.plannedFriends {
+					nextHasFriendConsumer[friend] = true
+				}
+			}
+		}
+		nextModules := resolveModules(nextAssociates, nextHasFriendConsumer)
+		if kotlinModulesEqual(modules, nextModules) && labelSliceMapsEqual(associates, nextAssociates) {
+			jr.kotlinModuleIterations = iter
+			return nextModules, nil
+		}
+		digest := kotlinModuleStateDigest(allLabels, nextModules, nextAssociates)
+		if prevIter, seen := seenStates[digest]; seen {
+			return nil, fmt.Errorf("Kotlin module planning oscillated between iterations %d and %d", prevIter, iter)
+		}
+		seenStates[digest] = iter
+		associates = nextAssociates
+		modules = nextModules
+	}
+	return nil, fmt.Errorf("Kotlin module planning did not converge after %d iterations", maxIterations)
+}
+
+func (jr *Resolver) effectiveKotlinModuleName(lbl label.Label) (string, error) {
+	return effectiveKotlinModuleNameFrom(jr.kotlinModules, lbl)
+}
+
+func (jr *Resolver) shouldEmitModuleName(lbl label.Label) (string, bool) {
+	if info, ok := jr.kotlinModules[lbl]; ok && info.emitModuleName {
+		return info.effectiveModuleName, true
+	}
+	return "", false
+}
+
 func (jr *Resolver) testSuiteHelperProvider(record providerRule, lbl label.Label) (provider.Provider, bool) {
 	helperClasses, ok := record.rule.PrivateAttr(testSuiteHelperClassesKey).([]types.ClassName)
 	if !ok || len(helperClasses) == 0 {
@@ -492,6 +905,124 @@ func (jr *Resolver) testSuiteHelperProvider(record providerRule, lbl label.Label
 		return provider.Provider{}, false
 	}
 	return p, true
+}
+
+func (jr *Resolver) subtreeExportEdges(registry provider.Registry) ([]component.Edge, error) {
+	roots := make(map[string]label.Label)
+	boundaries := make(map[string]bool)
+	for lbl, record := range jr.providerRules {
+		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) {
+			boundaries[lbl.Pkg] = true
+			if isSubtreeExport(record.config, record.file, record.rule) {
+				roots[lbl.Pkg] = lbl
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	ownerAt := func(directory string, sourceSet compilation.SourceSet) label.Label {
+		for {
+			if candidate, found := roots[directory]; found && jr.providerRules[candidate].facts.sourceSet == sourceSet {
+				return candidate
+			}
+			if directory == "" || boundaries[directory] {
+				return label.NoLabel
+			}
+			directory = path.Dir(directory)
+			if directory == "." {
+				directory = ""
+			}
+		}
+	}
+	owners := make(map[compilation.SourceSet]map[string]label.Label)
+	for _, set := range []compilation.SourceSet{productionSourceSet, supportSourceSet} {
+		owners[set] = make(map[string]label.Label)
+		packages := make(map[string]*java.Package)
+		dependencies := make(map[string][]string)
+		for from, record := range jr.providerRules {
+			if record.facts.sourceSet != set {
+				continue
+			}
+			for _, facts := range record.facts.sources {
+				directory := facts.Directory()
+				pkg := &java.Package{
+					Name:                     facts.PackageName(),
+					InternalClasses:          sorted_set.NewSortedSetFn(facts.InternalClasses(), types.ClassNameLess),
+					ImportedClasses:          sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
+					AmbiguousInternalClasses: sorted_set.NewSortedSetFn(facts.AmbiguousInternalClasses(), types.ClassNameLess),
+				}
+				if owner := ownerAt(directory, set); owner != label.NoLabel {
+					pkg.InternalAccessBoundary = owner.String()
+				}
+				packages[directory] = pkg
+				source := record
+				source.facts.sources = []compilation.SourceFacts{facts}
+				for _, dependency := range jr.inferProviderDependencies(registry, from, source) {
+					target := jr.providerRules[dependency]
+					if target.facts.sourceSet == set {
+						for _, owned := range target.facts.sources {
+							dependencies[directory] = append(dependencies[directory], owned.Directory())
+							samePackage := facts.PackageName() == owned.PackageName()
+							if jr.siblingFixtureCompiler(source, target, samePackage) {
+								if pkg.InternalAccessFriends == nil {
+									pkg.InternalAccessFriends = make(map[string]bool)
+								}
+								pkg.InternalAccessFriends[owned.Directory()] = true
+								if !samePackage {
+									visibleTo := label.New("", from.Pkg, "__pkg__")
+									jr.kotlinFriendVisibility[dependency] = appendLabelOnce(jr.kotlinFriendVisibility[dependency], visibleTo)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		graph, err := scc.NewWithDependencies(packages, dependencies)
+		if err != nil {
+			return nil, err
+		}
+		for _, group := range graph.Groups() {
+			owner := label.NoLabel
+			for _, directory := range group.Dirs {
+				if candidate := ownerAt(directory, set); candidate != label.NoLabel {
+					if owner != label.NoLabel && owner != candidate {
+						return nil, fmt.Errorf("SCC %v crosses java_export ownership boundaries %s and %s", group.Dirs, owner, candidate)
+					}
+					owner = candidate
+				}
+			}
+			for _, directory := range group.Dirs {
+				owners[set][directory] = owner
+			}
+		}
+	}
+	var edges []component.Edge
+	for lbl, record := range jr.providerRules {
+		additional := additionalExportKind(record.config, lbl.Pkg, record.rule.Kind())
+		if classifierFor(record.config).hasRole(record.rule.Kind(), roleExport) || (!additional && !classifierFor(record.config).hasRole(record.rule.Kind(), roleSourceLibrary)) {
+			continue
+		}
+		owner := label.NoLabel
+		if additional {
+			owner = ownerAt(lbl.Pkg, record.facts.sourceSet)
+		}
+		for _, facts := range record.facts.sources {
+			candidate := owners[record.facts.sourceSet][facts.Directory()]
+			if candidate == label.NoLabel {
+				continue
+			}
+			if owner != label.NoLabel && owner != candidate {
+				return nil, fmt.Errorf("compilation %s spans java_export ownership boundaries %s and %s", lbl, owner, candidate)
+			}
+			owner = candidate
+		}
+		if owner != label.NoLabel {
+			edges = append(edges, component.Edge{From: owner, To: lbl, Kind: component.Containment}, component.Edge{From: owner, To: lbl, Kind: component.Export})
+		}
+	}
+	return edges, nil
 }
 
 func registryWithTestSuiteHelpers(providers, helpers []provider.Provider) (provider.Registry, error) {
@@ -518,6 +1049,146 @@ func registryWithTestSuiteHelpers(providers, helpers []provider.Provider) (provi
 		return registry, nil
 	}
 	return provider.NewRegistry(providers)
+}
+
+func (jr *Resolver) inferKotlinFriendDeps(registry provider.Registry, hasRegistry bool, from label.Label, record providerRule, pkgs []types.PackageName, isTestRule bool) []string {
+	r := record.rule
+	depLabels := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	exportLabels := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	var unparsed []string
+	seenUnparsed := make(map[string]struct{})
+	addLabelTo := func(target *sorted_set.SortedSet[label.Label], lbl label.Label) {
+		if lbl == label.NoLabel {
+			return
+		}
+		normalized := normalizeLabelPreference(lbl, record.config.RepoName, from)
+		simplified := simplifyLabel(record.config.RepoName, normalized, from)
+		if simplified.Relative && simplified.Name == r.Name() {
+			return
+		}
+		target.Add(simplified)
+	}
+	addRawTo := func(target *sorted_set.SortedSet[label.Label], raw string) {
+		if raw == "" {
+			return
+		}
+		parsed, err := label.Parse(raw)
+		if err != nil {
+			if _, ok := seenUnparsed[raw]; !ok {
+				seenUnparsed[raw] = struct{}{}
+				unparsed = append(unparsed, raw)
+			}
+			return
+		}
+		addLabelTo(target, parsed)
+	}
+
+	// ensureKotlinExportsAreCompileDeps copies exports into deps before
+	// populateAssociatesAttr runs for Kotlin libraries with sources.
+	includesExports := isKotlinLibrary(record.config, r.Kind()) &&
+		!(classifierFor(record.config).hasRole(r.Kind(), roleExport) && ruleHasNoSources(r))
+	pc := configFor(record.config, from.Pkg)
+	pruneCovered := jr.components != nil && pc != nil && pc.ResolveToJavaExports()
+	isKotlinFriendConsumer := isTestOrFixtureRole(pc, r, isTestRule) && ruleHasKotlinSources(r)
+
+	if r.PrivateAttr(providerImportsKey) != nil {
+		// Generated rules resolve into fresh rules whose deps start from
+		// plannedDeps plus resolved deps/exports; # keep entries on the
+		// existing BUILD rule's deps/exports are merged only after Resolve
+		// (and a # keep dep cannot be moved to associates without duplicating
+		// it in both attrs). Mirror only the compile edges Resolve sees.
+		for _, dep := range record.facts.plannedDeps {
+			addRawTo(depLabels, dep)
+		}
+	} else {
+		for _, dep := range r.AttrStrings("deps") {
+			addRawTo(depLabels, dep)
+		}
+		if includesExports {
+			for _, exp := range r.AttrStrings("exports") {
+				addRawTo(exportLabels, exp)
+			}
+		}
+	}
+
+	var depOverrides map[label.Label]bool
+	var exportOverrides map[label.Label]bool
+	if hasRegistry {
+		var friendPackages *sorted_set.SortedSet[types.PackageName]
+		if isKotlinFriendConsumer {
+			friendPackages = sorted_set.NewSortedSetFn(pkgs, types.PackageNameLess)
+		}
+		inferredDeps, overrides := jr.inferRuleDependenciesWithOverrides(registry, from, record, friendPackages, true)
+		depOverrides = overrides
+		for _, dep := range inferredDeps {
+			addLabelTo(depLabels, dep)
+		}
+		if includesExports {
+			inferredExports, overrides := jr.inferRuleExportDependenciesWithOverrides(registry, from, record, friendPackages)
+			exportOverrides = overrides
+			for _, exp := range inferredExports {
+				addLabelTo(exportLabels, exp)
+			}
+		}
+	}
+
+	// Mirror populateAttr's setProviderLabelAttr pruning: rules without Kotlin
+	// test/fixture friendship prune deps before populateAssociatesAttr, and exports
+	// always prune before subtree members, re-exports, and ensureKotlinExportsAreCompileDeps.
+	if pruneCovered && !isKotlinFriendConsumer {
+		depLabels = jr.pruneCoveredProviderLabels(record.config, depLabels, from, depOverrides)
+	}
+	if includesExports {
+		if pruneCovered {
+			exportLabels = jr.pruneCoveredProviderLabels(record.config, exportLabels, from, exportOverrides)
+		}
+		if hasRegistry && jr.components != nil {
+			if classifierFor(record.config).hasRole(r.Kind(), roleExport) && isSubtreeExport(record.config, record.file, r) {
+				for _, member := range jr.components.Members(from) {
+					if _, found := jr.providerRules[member]; found {
+						addLabelTo(exportLabels, member)
+					}
+				}
+			}
+			if jr.isPublicBoundary(normalizeLabelPreference(from, record.config.RepoName, from)) {
+				for _, edge := range jr.components.EdgesFrom(from) {
+					if edge.Kind == component.ReExport {
+						addLabelTo(exportLabels, edge.To)
+					}
+				}
+			}
+		}
+		for _, exp := range exportLabels.SortedSlice() {
+			depLabels.Add(exp)
+		}
+	}
+
+	slices.Sort(unparsed)
+	deps := make([]string, 0, depLabels.Len()+len(unparsed))
+	for _, lbl := range depLabels.SortedSlice() {
+		deps = append(deps, lbl.String())
+	}
+	deps = append(deps, unparsed...)
+	return deps
+}
+
+// Published fixtures remain production providers, but their sibling main compiler
+// is a directional friend. Establish this only for known Kotlin compiler contracts
+// and source-set roots; a shared JVM package alone never grants friendship.
+func (jr *Resolver) siblingFixtureCompiler(fixture, main providerRule, samePackage bool) bool {
+	if !jr.nativeCompilerContract(fixture, "kt_jvm_library") || !jr.nativeCompilerContract(main, "kt_jvm_library") ||
+		!ruleHasKotlinSources(fixture.rule) || !ruleHasKotlinSources(main.rule) {
+		return false
+	}
+	fixtureConfig := configFor(fixture.config, fixture.file.Pkg)
+	mainConfig := configFor(main.config, main.file.Pkg)
+	if fixtureConfig == nil || path.Base(path.Clean(fixtureConfig.SourcesetRoot())) != "testFixtures" {
+		return false
+	}
+	if samePackage {
+		return mainConfig != nil && path.Clean(mainConfig.SourcesetRoot()) == siblingMainSourceset(fixtureConfig)
+	}
+	return crossPackageSiblingKotlinFriend(fixtureConfig, mainConfig)
 }
 
 func (jr *Resolver) inferProviderDependencies(registry provider.Registry, from label.Label, record providerRule) []label.Label {
@@ -553,6 +1224,34 @@ func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registr
 		}
 	}
 	return jr.inferDependenciesForInput(registry, from, record, "deps", input, friendPackages)
+}
+
+func (jr *Resolver) inferRuleExportDependenciesWithOverrides(registry provider.Registry, from label.Label, record providerRule, friendPackages *sorted_set.SortedSet[types.PackageName]) ([]label.Label, map[label.Label]bool) {
+	input := types.ResolveInput{
+		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}
+	for _, source := range record.facts.sources {
+		for _, class := range source.ExportedClasses() {
+			input.ImportedClasses.Add(class)
+		}
+	}
+	if resolveInput, ok := record.rule.PrivateAttr(providerImportsKey).(types.ResolveInput); ok {
+		if resolveInput.ExportedPackageNames != nil {
+			for _, pkg := range resolveInput.ExportedPackageNames.SortedSlice() {
+				input.ImportedPackageNames.Add(pkg)
+			}
+		}
+		if resolveInput.ExportedClassNames != nil {
+			for _, class := range resolveInput.ExportedClassNames.SortedSlice() {
+				input.ImportedClasses.Add(class)
+			}
+		}
+	}
+	if input.ImportedPackageNames.Len() == 0 && input.ImportedClasses.Len() == 0 {
+		return nil, nil
+	}
+	return jr.inferDependenciesForInput(registry, from, record, "exports", input, friendPackages)
 }
 
 func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from label.Label, record providerRule, attr string, input types.ResolveInput, friendPackages *sorted_set.SortedSet[types.PackageName]) ([]label.Label, map[label.Label]bool) {

@@ -361,6 +361,8 @@ public class GrpcServer {
               .addAllImportedClasses(data.usedTypes)
               .addAllExportedClasses(data.exportedTypes)
               .addAllInternalClasses(data.internalTypes)
+              .addAllAmbiguousInternalClasses(data.ambiguousInternalTypes)
+              .setHasInternalDeclarations(data.hasInternalDeclarations)
               .addAllDeclaredClasses(data.declaredTypes)
               .addAllImportedPackagesWithoutSpecificClasses(data.usedPackagesWithoutSpecificTypes)
               .addAllWildcardImports(data.wildcardImports)

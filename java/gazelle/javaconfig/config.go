@@ -39,6 +39,11 @@ const (
 	// Can be either "package" or "module". Defaults to "package".
 	JavaModuleGranularityDirective = "java_module_granularity"
 
+	// JavaKotlinModuleName declares the logical Kotlin module shared by generated
+	// kt_jvm_library targets below this package. It is independent of Bazel package
+	// and source-ownership boundaries and is inherited by child packages.
+	JavaKotlinModuleName = "java_kotlin_module_name"
+
 	// JavaTestFileSuffixes indicates within a test directory which files are test classes vs utility classes,
 	// based on their basename.
 	// It should be set up to match the value used for java_test_suite's test_suffixes attribute.
@@ -159,6 +164,7 @@ func (c *Config) NewChild() *Config {
 		mavenInstallFile:            c.mavenInstallFile,
 		mavenIndexFile:              c.mavenIndexFile,
 		moduleGranularity:           c.moduleGranularity,
+		kotlinModuleName:            c.kotlinModuleName,
 		repoRoot:                    c.repoRoot,
 		testMode:                    c.testMode,
 		customTestFileSuffixes:      c.customTestFileSuffixes,
@@ -201,6 +207,7 @@ type Config struct {
 	mavenInstallFile                                   string
 	mavenIndexFile                                     string
 	moduleGranularity                                  string
+	kotlinModuleName                                   string
 	repoRoot                                           string
 	testMode                                           string
 	customTestFileSuffixes                             []string
@@ -359,6 +366,18 @@ func (c *Config) SetModuleGranularity(granularity string) error {
 
 	c.moduleGranularity = granularity
 
+	return nil
+}
+
+func (c Config) KotlinModuleName() string {
+	return c.kotlinModuleName
+}
+
+func (c *Config) SetKotlinModuleName(name string) error {
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("%q: Kotlin module name must be a non-empty value without whitespace", name)
+	}
+	c.kotlinModuleName = name
 	return nil
 }
 
