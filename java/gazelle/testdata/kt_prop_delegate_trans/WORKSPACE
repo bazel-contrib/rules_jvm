@@ -20,9 +20,9 @@ kt_register_toolchains()
 
 http_archive(
     name = "rules_jvm_external",
-    sha256 = "23fe83890a77ac1a3ee143e2306ec12da4a845285b14ea13cb0df1b1e23658fe",
-    strip_prefix = "rules_jvm_external-4.3",
-    urls = ["https://github.com/bazelbuild/rules_jvm_external/archive/refs/tags/4.3.tar.gz"],
+    sha256 = "6e9f2b94ecb6aa7e7ec4a0fbf882b226ff5257581163e88bf70ae521555ad271",
+    strip_prefix = "rules_jvm_external-4.5",
+    urls = ["https://github.com/bazelbuild/rules_jvm_external/archive/refs/tags/4.5.tar.gz"],
 )
 
 load("@rules_jvm_external//:defs.bzl", "maven_install")

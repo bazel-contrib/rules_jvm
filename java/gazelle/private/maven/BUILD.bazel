@@ -12,7 +12,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//java/gazelle/private/bazel",
-        "//java/gazelle/private/maven/multiset",
+        "//java/gazelle/private/sorted_multiset",
         "//java/gazelle/private/types",
         "@com_github_rs_zerolog//:zerolog",
         "@gazelle//label",
