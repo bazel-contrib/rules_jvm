@@ -20,9 +20,15 @@ import java.io.Writer;
 import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -33,10 +39,13 @@ import javax.xml.stream.XMLStreamWriter;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.platform.engine.ConfigurationParameters;
 import org.junit.platform.engine.TestDescriptor;
 import org.junit.platform.engine.TestExecutionResult;
+import org.junit.platform.engine.TestSource;
 import org.junit.platform.engine.UniqueId;
 import org.junit.platform.engine.reporting.ReportEntry;
+import org.junit.platform.engine.support.descriptor.AbstractTestDescriptor;
 import org.junit.platform.engine.support.descriptor.ClassSource;
 import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.engine.support.descriptor.PackageSource;
@@ -475,6 +484,243 @@ public class BazelJUnitOutputListenerTest {
 
     Node item = xml.getElementsByTagName("testsuite").item(0);
     assertEquals(expected, item.getAttributes().getNamedItem("hostname").getNodeValue());
+  }
+
+  @Test
+  public void closeForInterruptConcurrentWithTestPlanExecutionFinished(@TempDir Path tempDir)
+      throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      for (int iteration = 0; iteration < 50; iteration++) {
+        Path xmlOut = tempDir.resolve("finish-" + iteration + ".xml");
+        TestFixture fixture = createFixture();
+        CyclicBarrier barrier = new CyclicBarrier(2);
+
+        try (BazelJUnitOutputListener listener = new BazelJUnitOutputListener(xmlOut)) {
+          listener.testPlanExecutionStarted(fixture.plan);
+          listener.executionStarted(fixture.engineId);
+          listener.executionStarted(fixture.suiteId);
+          listener.executionStarted(fixture.testId);
+          listener.executionFinished(fixture.testId, TestExecutionResult.successful());
+          listener.executionFinished(fixture.suiteId, TestExecutionResult.successful());
+          listener.executionFinished(fixture.engineId, TestExecutionResult.successful());
+
+          Future<?> finishTask =
+              executor.submit(
+                  () -> {
+                    barrier.await();
+                    listener.testPlanExecutionFinished(fixture.plan);
+                    return null;
+                  });
+          Future<?> interruptTask =
+              executor.submit(
+                  () -> {
+                    barrier.await();
+                    listener.closeForInterrupt();
+                    return null;
+                  });
+
+          finishTask.get();
+          interruptTask.get();
+        }
+
+        Document document =
+            DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xmlOut.toFile());
+        assertEquals("testsuites", document.getDocumentElement().getTagName());
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void closeForInterruptConcurrentWithDynamicTestEvents(@TempDir Path tempDir)
+      throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      for (int iteration = 0; iteration < 30; iteration++) {
+        Path xmlOut = tempDir.resolve("dynamic-" + iteration + ".xml");
+        TestFixture fixture = createFixture();
+        List<TestIdentifier> dynamicIds = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+          TestDescriptor dynamicDescriptor =
+              new SimpleTestDescriptor(
+                  fixture.suiteDescriptor.getUniqueId().append("dynamic", String.valueOf(i)),
+                  "dynamic[" + i + "]",
+                  TestDescriptor.Type.TEST,
+                  null);
+          fixture.suiteDescriptor.addChild(dynamicDescriptor);
+          TestIdentifier dynamicId = TestIdentifier.from(dynamicDescriptor);
+          fixture.plan.addInternal(dynamicId);
+          dynamicIds.add(dynamicId);
+        }
+
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        try (BazelJUnitOutputListener listener = new BazelJUnitOutputListener(xmlOut)) {
+          listener.testPlanExecutionStarted(fixture.plan);
+          listener.executionStarted(fixture.engineId);
+          listener.executionStarted(fixture.suiteId);
+
+          Future<?> runnerTask =
+              executor.submit(
+                  () -> {
+                    barrier.await();
+                    for (TestIdentifier dynamicId : dynamicIds) {
+                      listener.dynamicTestRegistered(dynamicId);
+                      listener.executionStarted(dynamicId);
+                      listener.reportingEntryPublished(
+                          dynamicId, ReportEntry.from(STDOUT_REPORT_ENTRY_KEY, "out"));
+                      listener.executionFinished(dynamicId, TestExecutionResult.successful());
+                    }
+                    listener.executionFinished(fixture.suiteId, TestExecutionResult.successful());
+                    listener.executionFinished(fixture.engineId, TestExecutionResult.successful());
+                    listener.testPlanExecutionFinished(fixture.plan);
+                    return null;
+                  });
+          Future<?> interruptTask =
+              executor.submit(
+                  () -> {
+                    barrier.await();
+                    listener.closeForInterrupt();
+                    return null;
+                  });
+
+          runnerTask.get();
+          interruptTask.get();
+        }
+
+        if (Files.exists(xmlOut)) {
+          Document document =
+              DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xmlOut.toFile());
+          assertEquals("testsuites", document.getDocumentElement().getTagName());
+        }
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void closeForInterruptBeforeTestPlanStarted(@TempDir Path tempDir) {
+    Path xmlOut = tempDir.resolve("before-start.xml");
+    TestFixture fixture = createFixture();
+
+    try (BazelJUnitOutputListener listener = new BazelJUnitOutputListener(xmlOut)) {
+      listener.closeForInterrupt();
+      listener.testPlanExecutionStarted(fixture.plan);
+      listener.executionStarted(fixture.engineId);
+      listener.executionStarted(fixture.suiteId);
+      listener.executionStarted(fixture.testId);
+      listener.executionFinished(fixture.testId, TestExecutionResult.successful());
+      listener.executionFinished(fixture.suiteId, TestExecutionResult.successful());
+      listener.executionFinished(fixture.engineId, TestExecutionResult.successful());
+      listener.testPlanExecutionFinished(fixture.plan);
+    }
+  }
+
+  @Test
+  public void closeForInterruptAfterTestPlanFinished(@TempDir Path tempDir) throws Exception {
+    Path xmlOut = tempDir.resolve("after-finish.xml");
+    TestFixture fixture = createFixture();
+
+    try (BazelJUnitOutputListener listener = new BazelJUnitOutputListener(xmlOut)) {
+      listener.testPlanExecutionStarted(fixture.plan);
+      listener.executionStarted(fixture.engineId);
+      listener.executionStarted(fixture.suiteId);
+      listener.executionStarted(fixture.testId);
+      listener.executionFinished(fixture.testId, TestExecutionResult.successful());
+      listener.executionFinished(fixture.suiteId, TestExecutionResult.successful());
+      listener.executionFinished(fixture.engineId, TestExecutionResult.successful());
+      listener.testPlanExecutionFinished(fixture.plan);
+      listener.closeForInterrupt();
+    }
+
+    Document document =
+        DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xmlOut.toFile());
+    assertEquals("testsuites", document.getDocumentElement().getTagName());
+    assertEquals(1, document.getElementsByTagName("testcase").getLength());
+  }
+
+  private static final ConfigurationParameters EMPTY_CONFIG =
+      new ConfigurationParameters() {
+        @Override
+        public Optional<String> get(String key) {
+          return Optional.empty();
+        }
+
+        @Override
+        public Optional<Boolean> getBoolean(String key) {
+          return Optional.empty();
+        }
+
+        @Override
+        public int size() {
+          return 0;
+        }
+      };
+
+  private static TestFixture createFixture() {
+    UniqueId engineUniqueId = UniqueId.forEngine("junit-jupiter");
+    TestDescriptor engineDescriptor =
+        new SimpleTestDescriptor(
+            engineUniqueId, "JUnit Jupiter", TestDescriptor.Type.CONTAINER, null);
+    TestDescriptor suiteDescriptor =
+        new SimpleTestDescriptor(
+            engineUniqueId.append("class", BazelJUnitOutputListenerTest.class.getName()),
+            BazelJUnitOutputListenerTest.class.getSimpleName(),
+            TestDescriptor.Type.CONTAINER,
+            ClassSource.from(BazelJUnitOutputListenerTest.class));
+    TestDescriptor testDescriptor =
+        new SimpleTestDescriptor(
+            suiteDescriptor.getUniqueId().append("method", "sampleTest()"),
+            "sampleTest()",
+            TestDescriptor.Type.TEST,
+            null);
+    suiteDescriptor.addChild(testDescriptor);
+    engineDescriptor.addChild(suiteDescriptor);
+
+    TestPlan plan = TestPlan.from(List.of(engineDescriptor), EMPTY_CONFIG);
+    return new TestFixture(
+        plan,
+        suiteDescriptor,
+        TestIdentifier.from(engineDescriptor),
+        TestIdentifier.from(suiteDescriptor),
+        TestIdentifier.from(testDescriptor));
+  }
+
+  private static final class TestFixture {
+    final TestPlan plan;
+    final TestDescriptor suiteDescriptor;
+    final TestIdentifier engineId;
+    final TestIdentifier suiteId;
+    final TestIdentifier testId;
+
+    TestFixture(
+        TestPlan plan,
+        TestDescriptor suiteDescriptor,
+        TestIdentifier engineId,
+        TestIdentifier suiteId,
+        TestIdentifier testId) {
+      this.plan = plan;
+      this.suiteDescriptor = suiteDescriptor;
+      this.engineId = engineId;
+      this.suiteId = suiteId;
+      this.testId = testId;
+    }
+  }
+
+  private static final class SimpleTestDescriptor extends AbstractTestDescriptor {
+    private final Type type;
+
+    SimpleTestDescriptor(UniqueId uniqueId, String displayName, Type type, TestSource source) {
+      super(uniqueId, displayName, source);
+      this.type = type;
+    }
+
+    @Override
+    public Type getType() {
+      return type;
+    }
   }
 
   private Document generateTestXml(TestPlan testPlan, TestData testCase) {
