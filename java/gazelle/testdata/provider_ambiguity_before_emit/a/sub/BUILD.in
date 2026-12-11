@@ -1,0 +1,4 @@
+java_library(
+    name = "sub",
+    srcs = ["Shared.java"],
+)

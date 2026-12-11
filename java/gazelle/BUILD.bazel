@@ -19,6 +19,7 @@ go_library(
         "provider_candidates.go",
         "provider_facts.go",
         "provider_graph.go",
+        "provider_preflight.go",
         "provider_projection.go",
         "provider_selection.go",
         "resolve.go",

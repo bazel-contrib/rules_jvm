@@ -91,6 +91,9 @@ func ResolveToJavaExport(c *config.Config, candidates []resolve.FindResult, from
 		return candidates
 	}
 	service.resolver.ensureProviders(c)
+	if service.resolver.providersFailed {
+		service.resolver.lang.fatalMsg("JVM provider preflight failed")
+	}
 	return service.resolver.tryResolvingToJavaExport(candidates, c.RepoName, from)
 }
 
@@ -102,6 +105,7 @@ type Resolver struct {
 	obsoleteBuildFiles           map[string]*rule.File
 	obsoleteBuildConfigs         map[string]*config.Config
 	obsoleteBuildEmpty           map[string][]*rule.Rule
+	preflightDone                bool
 	components                   *component.Index
 	providerRules                map[label.Label]providerRule
 	forwardedAPIs                map[label.Label]label.Label
@@ -247,6 +251,7 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 		return
 	}
 	jr.ensureProviders(c)
+	jr.preflightProviders(ix)
 	resolveInput := imports.(types.ResolveInput)
 
 	packageConfig := configFor(c, from.Pkg)
