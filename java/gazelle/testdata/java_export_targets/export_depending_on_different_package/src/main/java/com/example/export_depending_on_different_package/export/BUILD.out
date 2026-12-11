@@ -11,9 +11,6 @@ java_export(
 java_library(
     name = "export",
     srcs = ["DependOnLib.java"],
-    visibility = [
-        "//export_depending_on_different_package/src/main/java/com/example/export_depending_on_different_package/export:__pkg__",
-        "//export_depending_on_different_package/src/main/java/com/example/export_depending_on_different_package/lib:__pkg__",
-    ],
+    visibility = ["//export_depending_on_different_package/src/main/java/com/example/export_depending_on_different_package/export:__pkg__"],
     deps = ["//export_depending_on_different_package/src/main/java/com/example/export_depending_on_different_package/lib"],
 )

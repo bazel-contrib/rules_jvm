@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"sort"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/component"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/kotlin"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
@@ -27,6 +29,7 @@ import (
 const languageName = "java"
 
 const javaExportResolverKey = "github.com/bazel-contrib/rules_jvm/java/gazelle.javaExportResolver"
+const managedLoadsKey = "github.com/bazel-contrib/rules_jvm/java/gazelle.managedLoads"
 
 type javaExportResolverService struct {
 	resolver *Resolver
@@ -34,6 +37,42 @@ type javaExportResolverService struct {
 
 func installJavaExportResolver(c *config.Config, resolver *Resolver) {
 	c.Exts[javaExportResolverKey] = &javaExportResolverService{resolver: resolver}
+}
+
+// RegisterManagedLoads records a language's LoadInfo declarations on c in
+// language registration order so Java/Kotlin load contract checks mirror
+// Gazelle's active LoadFixer table without hardcoding companion languages.
+func RegisterManagedLoads(c *config.Config, loads []rule.LoadInfo) {
+	if c == nil || len(loads) == 0 {
+		return
+	}
+	if c.Exts == nil {
+		c.Exts = make(map[string]interface{})
+	}
+	registered, _ := c.Exts[managedLoadsKey].(*[]rule.LoadInfo)
+	if registered == nil {
+		list := make([]rule.LoadInfo, 0, len(loads))
+		registered = &list
+		c.Exts[managedLoadsKey] = registered
+	}
+	for _, li := range loads {
+		*registered = append(*registered, rule.LoadInfo{
+			Name:    li.Name,
+			Symbols: append([]string(nil), li.Symbols...),
+		})
+	}
+}
+
+func registeredManagedLoads(c *config.Config, lang *javaLang) []rule.LoadInfo {
+	if c != nil && c.Exts != nil {
+		if registered, ok := c.Exts[managedLoadsKey].(*[]rule.LoadInfo); ok && registered != nil && len(*registered) > 0 {
+			return *registered
+		}
+	}
+	if lang != nil {
+		return lang.Loads()
+	}
+	return baseJavaLoads
 }
 
 // ResolveToJavaExport resolves candidates to the unique Java export boundary that covers them.
@@ -51,7 +90,8 @@ func ResolveToJavaExport(c *config.Config, candidates []resolve.FindResult, from
 	if packageConfig == nil || !packageConfig.ResolveToJavaExports() {
 		return candidates
 	}
-	return service.resolver.tryResolvingToJavaExport(candidates, from)
+	service.resolver.ensureProviders(c)
+	return service.resolver.tryResolvingToJavaExport(candidates, c.RepoName, from)
 }
 
 // Resolver satisfies the resolve.Resolver interface. It's the
@@ -59,26 +99,34 @@ func ResolveToJavaExport(c *config.Config, candidates []resolve.FindResult, from
 //
 // See resolve.Resolver for more information.
 type Resolver struct {
-	lang          *javaLang
-	internalCache *lru.Cache
-	// classIndex is a lazy per-package index, built only for packages with ambiguous
-	// resolution (split packages). Maintains prod/test distinction.
-	classIndex map[types.PackageName]*packageClassIndex
+	obsoleteBuildFiles           map[string]*rule.File
+	obsoleteBuildConfigs         map[string]*config.Config
+	obsoleteBuildEmpty           map[string][]*rule.Rule
+	components                   *component.Index
+	providerRules                map[label.Label]providerRule
+	forwardedAPIs                map[label.Label]label.Label
+	providerPublications         map[bool]map[label.Label][]label.Label
+	providersBySourcesetRoot     map[string][]label.Label
+	kotlinConsumers              map[label.Label]providerRule
+	loadFixerTables              map[loadFixerCacheKey]loadFixerTable
+	inferredProviderDependencies map[label.Label][]label.Label
+	kotlinTestPackages           map[types.PackageName][]label.Label
+	kotlinFriendVisibility       map[label.Label][]label.Label
+	lang                         *javaLang
+	internalCache                *lru.Cache
 	// configs provides a map from pkg to config. This allows us to use the config in
 	// Embeds.
-	configs              map[string]*config.Config
-	obsoleteBuildFiles   map[string]*rule.File
-	obsoleteBuildConfigs map[string]*config.Config
-	obsoleteBuildEmpty   map[string][]*rule.Rule
+	configs         map[string]*config.Config
+	providersFailed bool
 }
 
-// packageClassIndex maps class names to their providing labels for a single package.
-// Built lazily per-package only when that package has ambiguous resolution.
-type packageClassIndex struct {
-	// prod maps bare outer class name -> providers (non-testonly rules)
-	prod map[string][]label.Label
-	// test maps bare outer class name -> providers (testonly rules)
-	test map[string][]label.Label
+func appendLabelOnce(labels []label.Label, candidate label.Label) []label.Label {
+	for _, existing := range labels {
+		if existing == candidate {
+			return labels
+		}
+	}
+	return append(labels, candidate)
 }
 
 func NewResolver(lang *javaLang) *Resolver {
@@ -88,10 +136,11 @@ func NewResolver(lang *javaLang) *Resolver {
 	}
 
 	return &Resolver{
-		lang:          lang,
-		internalCache: internalCache,
-		classIndex:    make(map[types.PackageName]*packageClassIndex),
-		configs:       make(map[string]*config.Config),
+		lang:                   lang,
+		kotlinTestPackages:     make(map[types.PackageName][]label.Label),
+		kotlinFriendVisibility: make(map[label.Label][]label.Label),
+		internalCache:          internalCache,
+		configs:                make(map[string]*config.Config),
 	}
 }
 
@@ -105,11 +154,60 @@ func (jr *Resolver) Imports(c *config.Config, r *rule.Rule, f *rule.File) []reso
 	// Cache config for use in Embeds, which doesn't receive config in its interface
 	jr.configs[f.Pkg] = c
 
-	if !isJvmLibrary(c, r.Kind()) && r.Kind() != "java_test_suite" && r.Kind() != "java_export" {
+	kinds := classifierFor(c)
+	isProvider := kinds.hasRole(r.Kind(), roleJvmLibrary) || kinds.hasRole(r.Kind(), roleTestSuite)
+	lbl := label.New("", f.Pkg, r.Name())
+	if isProvider {
+		jr.recordProviderRule(c, r, f)
+	}
+	pc := configFor(c, f.Pkg)
+	var consumerFacts generatedProviderFacts
+	isKotlinConsumer := !isProvider && (ruleHasKotlinSources(r) || r.Attr("associates") != nil || r.Attr("kotlin_associates") != nil || r.Attr("module_name") != nil)
+	if isProvider {
+		consumerFacts = jr.providerRules[lbl].facts
+	} else if isKotlinConsumer {
+		consumerFacts = jr.extractRuleFacts(c, r, f)
+	}
+	if isTestOrFixtureRole(pc, r, ruleIsTestOnly(r) || isTestRuleKind(c, pc, r.Kind())) && ruleHasKotlinSources(r) {
+		if packages, ok := r.PrivateAttr(packagesKey).([]types.ResolvableJavaPackage); ok {
+			for _, pkg := range packages {
+				name := pkg.PackageName()
+				jr.kotlinTestPackages[name] = appendLabelOnce(jr.kotlinTestPackages[name], label.New("", f.Pkg, "__pkg__"))
+			}
+		}
+		if packages, ok := r.PrivateAttr(testPackagesKey).([]types.PackageName); ok {
+			for _, name := range packages {
+				jr.kotlinTestPackages[name] = appendLabelOnce(jr.kotlinTestPackages[name], label.New("", f.Pkg, "__pkg__"))
+			}
+		}
+		for _, source := range consumerFacts.sources {
+			pkg := source.PackageName()
+			jr.kotlinTestPackages[pkg] = appendLabelOnce(jr.kotlinTestPackages[pkg], label.New("", f.Pkg, "__pkg__"))
+		}
+	}
+	if !isProvider {
+		if isKotlinConsumer {
+			if jr.kotlinConsumers == nil {
+				jr.kotlinConsumers = make(map[label.Label]providerRule)
+			}
+			preferences := make(map[string]map[label.Label]struct{}, 2)
+			for _, attr := range []string{"deps", "exports"} {
+				preferences[attr] = collectExistingLabelPreferences(r, attr, c.RepoName, lbl)
+			}
+			record := providerRule{
+				rule:        r,
+				file:        f,
+				config:      c,
+				facts:       consumerFacts,
+				preferences: preferences,
+			}
+			if input, found := r.PrivateAttr(providerImportsKey).(types.ResolveInput); found {
+				record.imports = &input
+			}
+			jr.kotlinConsumers[lbl] = record
+		}
 		return nil
 	}
-
-	lbl := label.New("", f.Pkg, r.Name())
 
 	var out []resolve.ImportSpec
 	if pkgs := r.PrivateAttr(packagesKey); pkgs != nil {
@@ -128,7 +226,7 @@ func (jr *Resolver) Imports(c *config.Config, r *rule.Rule, f *rule.File) []reso
 
 func (jr *Resolver) Embeds(r *rule.Rule, from label.Label) []label.Label {
 	embedStrings := r.AttrStrings("embed")
-	if isJavaProtoLibrary(jr.configs[from.Pkg], r.Kind()) {
+	if classifierFor(jr.configs[from.Pkg]).hasRole(r.Kind(), roleProto) {
 		embedStrings = append(embedStrings, r.AttrString("proto"))
 	}
 
@@ -148,9 +246,10 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 	if r.Kind() == "alias" {
 		return
 	}
+	jr.ensureProviders(c)
 	resolveInput := imports.(types.ResolveInput)
 
-	packageConfig := c.Exts[languageName].(javaconfig.Configs)[from.Pkg]
+	packageConfig := configFor(c, from.Pkg)
 	if packageConfig == nil {
 		jr.lang.logger.Fatal().Msg("failed retrieving package config")
 	}
@@ -158,10 +257,12 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 	if ruleIsTestOnly(r) {
 		isTestRule = true
 	}
+	packageConfig = jr.configWithoutPublishedArtifact(packageConfig, from)
+	packageConfig = jr.configWithoutFriendArtifacts(c, packageConfig, ix, r, resolveInput, isTestRule, from)
 
-	// If the current library is exported under a `java_export`, it shouldn't be visible for targets outside the java_export.
-	if packageConfig.ResolveToJavaExports() && isJavaLibrary(c, r.Kind()) {
-		visibility := jr.lang.javaExportIndex.VisibilityForLabel(from)
+	// Bundled declarations are accessed through their publication; other providers need direct access.
+	if packageConfig.ResolveToJavaExports() && isJvmLibrary(c, r.Kind()) {
+		visibility := jr.providerVisibility(normalizeLabelPreference(from, c.RepoName, from))
 		if visibility != nil {
 			var asStrings []string
 			for _, vis := range visibility.SortedSlice() {
@@ -174,16 +275,97 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 		}
 	}
 
-	jr.populateAttr(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
+	depsOverrides := jr.populateAttr(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
 	jr.populateAttr(c, packageConfig, r, "exports", resolveInput.ExportedPackageNames, resolveInput.ExportedClassNames, ix, isTestRule, from, resolveInput.PackageNames)
-
 	if ruleHasKotlinSources(r) {
 		jr.addMavenCompileCompanions(c, packageConfig, r, resolveInput, from)
 	}
+	if isKotlinLibrary(c, r.Kind()) {
+		if err := ensureKotlinExportsAreCompileDeps(c, r, from); err != nil {
+			jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid Kotlin compile dependency label")
+			jr.lang.hasHadErrors = true
+		}
+	}
 
 	jr.populateAssociatesAttr(c, ix, resolveInput, r, isTestRule, from)
+	if isTestOrFixtureRole(packageConfig, r, isTestRule) && ruleHasKotlinSources(r) {
+		jr.setProviderLabelAttr(c, packageConfig, r, "deps", sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess), from, depsOverrides)
+	}
 
 	jr.populatePluginsAttr(c, ix, resolveInput, packageConfig, from, isTestRule, r)
+}
+
+func isTestOrFixtureSourceSet(pc *javaconfig.Config) bool {
+	if pc == nil || pc.SourcesetRoot() == "" {
+		return false
+	}
+	base := path.Base(path.Clean(pc.SourcesetRoot()))
+	return base == "test" || base == "testFixtures"
+}
+
+func isTestOrFixtureRole(pc *javaconfig.Config, r *rule.Rule, isTestRule bool) bool {
+	if isTestRule {
+		return true
+	}
+	if isTestOrFixtureSourceSet(pc) {
+		return true
+	}
+	if facts, ok := r.PrivateAttr(providerFactsKey).(generatedProviderFacts); ok {
+		return facts.sourceSet == testSourceSet || facts.sourceSet == supportSourceSet
+	}
+	return false
+}
+
+func (jr *Resolver) populateAssociatesAttr(c *config.Config, ix *resolve.RuleIndex, resolveInput types.ResolveInput, r *rule.Rule, isTestRule bool, from label.Label) {
+	if !ruleHasKotlinSources(r) {
+		return
+	}
+	if !isTestRule {
+		jr.populateProductionAssociatesAttr(c, r, from)
+		return
+	}
+
+	associates := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	for _, pkg := range resolveInput.PackageNames.SortedSlice() {
+		mainSpec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(pkg, false, false).String()}
+		matches := ix.FindRulesByImportWithConfig(c, mainSpec, languageName)
+		if len(matches) == 1 && matches[0].Label != from {
+			associates.Add(simplifyLabel(c.RepoName, matches[0].Label, from))
+		}
+	}
+	if associates.Len() == 0 {
+		return
+	}
+
+	asStrings := make([]string, 0, associates.Len())
+	associateSet := make(map[string]bool, associates.Len())
+	for _, a := range associates.SortedSlice() {
+		s := a.String()
+		asStrings = append(asStrings, s)
+		associateSet[s] = true
+	}
+	r.SetAttr("associates", asStrings)
+
+	if deps := r.AttrStrings("deps"); len(deps) > 0 {
+		kept := make([]string, 0, len(deps))
+		for _, d := range deps {
+			if !associateSet[d] {
+				kept = append(kept, d)
+			}
+		}
+		if len(kept) == 0 {
+			r.DelAttr("deps")
+		} else {
+			r.SetAttr("deps", kept)
+		}
+	}
+}
+
+func (jr *Resolver) configWithoutPublishedArtifact(pc *javaconfig.Config, from label.Label) *javaconfig.Config {
+	if jr.components == nil {
+		return pc
+	}
+	return jr.configWithoutProviderArtifact(pc, label.New("", from.Pkg, from.Name))
 }
 
 func isTestRuleKind(c *config.Config, packageConfig *javaconfig.Config, kind string) bool {
@@ -237,7 +419,8 @@ func (jr *Resolver) addMavenCompileCompanions(c *config.Config, pc *javaconfig.C
 			}
 			selected = append(selected, parsed.Abs(from.Repo, from.Pkg))
 			if attrName == "deps" {
-				deps.Add(simplifyLabel(c.RepoName, parsed, from))
+				normalized := normalizeLabelPreference(parsed, c.RepoName, from)
+				deps.Add(simplifyLabel(c.RepoName, normalized, from))
 			}
 		}
 	}
@@ -252,73 +435,59 @@ func (jr *Resolver) addMavenCompileCompanions(c *config.Config, pc *javaconfig.C
 			deps.Add(simplifyLabel(c.RepoName, companion, from))
 		}
 	}
-	if err := setLabelAttrIncludingExistingValues(r, "deps", deps); err != nil {
-		jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid label in deps")
-		jr.lang.hasHadErrors = true
-	}
+	setManagedLabelAttr(r, "deps", deps)
 }
 
-// populateAssociatesAttr makes a Kotlin test target a friend (associate) of the production
-// library for its own package(s). Gradle compiles a module's main and test sources as one
-// Kotlin module, so tests can read main's `internal` members; per-package Bazel targets are
-// separate modules, and a rules_kotlin associate restores that single-module friendship.
+// ensureKotlinExportsAreCompileDeps puts every exported library on this target's own
+// compile classpath. rules_kotlin propagates exports to consumers but deliberately builds
+// a kt_jvm_library's compile classpath from deps and associates only.
 //
-// The associate must itself be a single module, so it is the same-package production
-// counterpart: the in-repo, non-test provider of the test's own package (found via the index;
-// for a collapsed SCC main library this is the one target that registers the package). When a
-// package has more than one in-repo provider the friendship is ambiguous, so it is skipped --
-// the resulting "internal in another module" compile error points at the real problem.
-//
-// `associates` exists only on Kotlin test rules, so this is gated on the rule having Kotlin
-// sources; a java_test/java_junit5_test has no such attribute.
-func (jr *Resolver) populateAssociatesAttr(c *config.Config, ix *resolve.RuleIndex, resolveInput types.ResolveInput, r *rule.Rule, isTestRule bool, from label.Label) {
-	if !ruleHasKotlinSources(r) {
-		return
-	}
-	if !isTestRule {
-		jr.populateProductionAssociatesAttr(c, r, from)
-		return
+// This runs before associates normalization so a same-module Kotlin dependency may still
+// move from deps to associates, which supplies the same compile edge without listing the
+// target in both attributes.
+func ensureKotlinExportsAreCompileDeps(c *config.Config, r *rule.Rule, from label.Label) error {
+	if len(r.AttrStrings("exports")) == 0 || (classifierFor(c).hasRole(r.Kind(), roleExport) && ruleHasNoSources(r)) {
+		return nil
 	}
 
-	associates := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
-	for _, pkg := range resolveInput.PackageNames.SortedSlice() {
-		mainSpec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(pkg, false, false).String()}
-		matches := ix.FindRulesByImportWithConfig(c, mainSpec, languageName)
-		if len(matches) == 1 && matches[0].Label != from {
-			associates.Add(simplifyLabel(c.RepoName, matches[0].Label, from))
-		}
-	}
-	if associates.Len() == 0 {
-		return
-	}
-
-	asStrings := make([]string, 0, associates.Len())
-	associateSet := make(map[string]bool, associates.Len())
-	for _, a := range associates.SortedSlice() {
-		s := a.String()
-		asStrings = append(asStrings, s)
-		associateSet[s] = true
-	}
-	r.SetAttr("associates", asStrings)
-
-	// An associate is a friend dependency already on the compile and runtime classpath, so
-	// drop it from deps to avoid naming the same target twice (rules_kotlin treats associates
-	// as deps).
-	if deps := r.AttrStrings("deps"); len(deps) > 0 {
-		kept := make([]string, 0, len(deps))
-		for _, d := range deps {
-			if !associateSet[d] {
-				kept = append(kept, d)
+	compileDeps := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	for _, attrName := range []string{"deps", "exports"} {
+		for _, raw := range r.AttrStrings(attrName) {
+			parsed, err := label.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("error converting Kotlin %s %q to label: %w", attrName, raw, err)
 			}
+			normalized := normalizeLabelPreference(parsed, c.RepoName, from)
+			compileDeps.Add(simplifyLabel(c.RepoName, normalized, from))
 		}
-		if len(kept) == 0 {
-			r.DelAttr("deps")
-		} else {
-			r.SetAttr("deps", kept)
+	}
+	setManagedLabelAttr(r, "deps", compileDeps)
+	return nil
+}
+
+func excludeDeps(c *config.Config, r *rule.Rule, from label.Label, excluded map[label.Label]struct{}) {
+	deps := r.AttrStrings("deps")
+	if len(excluded) == 0 || len(deps) == 0 {
+		return
+	}
+	var kept []string
+	for _, dep := range deps {
+		parsed, err := label.Parse(dep)
+		if err != nil {
+			kept = append(kept, dep)
+			continue
 		}
+		if _, remove := excluded[normalizeLabelPreference(parsed, c.RepoName, from)]; !remove {
+			kept = append(kept, dep)
+		}
+	}
+	if len(kept) != len(deps) {
+		replaceStringListAttr(r, "deps", kept)
 	}
 }
 
+// replaceStringListAttr clears the destination AST before setting a managed list.
+// Gazelle's rule.SetAttr updates AttrStrings but may leave the old expression in place.
 func replaceStringListAttr(r *rule.Rule, attrName string, values []string) {
 	r.DelAttr(attrName)
 	if len(values) > 0 {
@@ -326,6 +495,7 @@ func replaceStringListAttr(r *rule.Rule, attrName string, values []string) {
 	}
 }
 
+// Inspect the literal list directly to avoid copying srcs for each query.
 func ruleHasKotlinSources(r *rule.Rule) bool {
 	srcs, _ := r.Attr("srcs").(*build.ListExpr)
 	if srcs == nil {
@@ -339,13 +509,24 @@ func ruleHasKotlinSources(r *rule.Rule) bool {
 	return false
 }
 
+func ruleHasNoSources(r *rule.Rule) bool {
+	switch srcs := r.Attr("srcs").(type) {
+	case nil:
+		return true
+	case *build.ListExpr:
+		return len(srcs.List) == 0
+	default:
+		return false
+	}
+}
+
 // ruleIsTestOnly reports whether the rule sets `testonly = True`. Older Gazelle
 // releases stored `SetAttr("testonly", true)` as `*build.LiteralExpr{Token:"True"}`;
 // current releases store it as `*build.Ident{Name:"True"}`. Accept either shape so
 // downstream logic (isTestRule) works across Gazelle versions.
 func ruleIsTestOnly(r *rule.Rule) bool {
-	testonly, known := ruleTestOnlyValue(r)
-	return known && testonly
+	testonly, _ := ruleTestOnlyValue(r)
+	return testonly
 }
 
 func ruleTestOnlyValue(r *rule.Rule) (testonly, known bool) {
@@ -444,199 +625,134 @@ func findClassRuleWithOverride(c *config.Config, className types.ClassName) (lab
 	return resolve.FindRuleWithOverride(c, importSpec, languageName)
 }
 
-func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) {
+func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) map[label.Label]bool {
 	hasKotlinSources := ruleHasKotlinSources(r)
-	labels := sorted_set.NewSortedSetFn[label.Label]([]label.Label{}, sorted_set.LabelLess)
-
-	// Build a map of package -> classes for efficient lookup during class-level resolution
-	classesByPackage := make(map[types.PackageName][]types.ClassName)
-	if importedClasses != nil {
-		for _, cls := range importedClasses.SortedSlice() {
-			pkg := cls.PackageName()
-			classesByPackage[pkg] = append(classesByPackage[pkg], cls)
-		}
+	friendPackages := ownPackageNames
+	if !isTestOrFixtureRole(pc, r, isTestRule) || !hasKotlinSources {
+		friendPackages = nil
 	}
-
-	for _, imp := range requiredPackageNames.SortedSlice() {
-		// rules_kotlin supplies the Kotlin standard library implicitly, but Java rules do
-		// not. Only suppress kotlin.* dependencies for targets that contain Kotlin sources.
-		if hasKotlinSources && kotlin.IsStdlib(imp) {
-			continue
-		}
-
-		var pkgClasses []string
-		for _, cls := range classesByPackage[imp] {
-			pkgClasses = append(pkgClasses, cls.BareOuterClassName())
-		}
-
-		// Check if any imported class has an explicit resolve directive.
-		// If so, we must use class-level resolution to respect those overrides,
-		// since package-level resolution (including resolve_regexp) would otherwise
-		// take precedence and ignore class-specific directives.
-		hasClassOverrides := false
-		if len(classesByPackage[imp]) > 0 {
-			for _, className := range classesByPackage[imp] {
-				if _, found := findClassRuleWithOverride(c, className); found {
-					hasClassOverrides = true
-					break
-				}
+	labels := sorted_set.NewSortedSetFn[label.Label]([]label.Label{}, sorted_set.LabelLess)
+	overrides := make(map[label.Label]bool)
+	addOverride := func(lbl label.Label) {
+		labels.Add(simplifyLabel(c.RepoName, lbl, from))
+		overrides[normalizeLabelPreference(lbl, c.RepoName, from)] = true
+	}
+	preferredExistingLabels := jr.providerLabelPreferences(r, attrName, c.RepoName, from)
+	if jr.components == nil {
+		jr.ensureProviders(c)
+	}
+	namedPackages := make(map[types.PackageName]bool)
+	resolvedPackages := make(map[types.PackageName]bool)
+	erroredPackages := make(map[types.PackageName]bool)
+	unresolvedByPackage := make(map[types.PackageName][]string)
+	if importedClasses != nil {
+		for _, class := range importedClasses.SortedSlice() {
+			pkg := class.PackageName()
+			namedPackages[pkg] = true
+			isOwnPackage := ownPackageNames != nil && ownPackageNames.Contains(pkg)
+			if jr.implicitProviderClass(hasKotlinSources, from, attrName, class) {
+				resolvedPackages[pkg] = true
+				continue
 			}
-		}
-
-		// If there are class-level overrides, skip package-level resolution and go
-		// directly to class-level resolution to ensure overrides are respected.
-		if hasClassOverrides {
-			jr.lang.logger.Debug().
-				Str("package", imp.Name).
-				Strs("classes", pkgClasses).
-				Stringer("from", from).
-				Msg("class-level resolve directive found, using class-level resolution")
-
-			for _, className := range classesByPackage[imp] {
-				// Check for explicit resolve directive for this specific class first
-				if ol, found := findClassRuleWithOverride(c, className); found {
-					labels.Add(simplifyLabel(c.RepoName, ol, from))
-					continue
-				}
-
-				l, err := jr.lang.mavenResolver.ResolveClass(className, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
-				if err != nil {
-					jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
-					continue
-				}
-				if l == label.NoLabel {
-					l = jr.resolveSingleClass(c, pc, className, ix, from, isTestRule)
-				}
-				if l == label.NoLabel {
-					l, err = jr.resolveMavenWholePackageClass(pc, className)
-					if err != nil {
-						jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
-						continue
-					}
-				}
-				if l != label.NoLabel {
-					labels.Add(simplifyLabel(c.RepoName, l, from))
-				}
+			if override, found := findClassRuleWithOverride(c, class); found {
+				addOverride(override)
+				resolvedPackages[pkg] = true
+				continue
 			}
-			continue
-		}
-
-		// Try package-level resolution first (fast path)
-		dep, ambiguous := jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, hasKotlinSources, ownPackageNames, pkgClasses)
-		if dep != label.NoLabel {
-			labels.Add(simplifyLabel(c.RepoName, dep, from))
-
-			// The package resolved unambiguously to a single target, but an external
-			// gazelle plugin (e.g. a proto/wire generator) may own some classes of the same
-			// package. Class import specs are never registered in the global index, so a
-			// class-level lookup always falls through to registered CrossResolvers. Only
-			// probe classes the resolved target doesn't already declare, to keep the fast
-			// path fast when there is no external provider.
-			for _, className := range classesByPackage[imp] {
-				if jr.ruleDeclaresClass(dep, className) {
-					continue
-				}
-				if l := jr.resolveClassFromCrossResolver(c, pc, className, ix, from); l != label.NoLabel {
-					labels.Add(l)
-					continue
-				}
-				if isTestRule {
-					// A test may import a class from a testonly library (e.g. a testFixtures source
-					// set) whose package the resolved production target also owns; the in-repo class
-					// index includes testonly providers for test rules.
-					if l := jr.resolveSingleClass(c, pc, className, ix, from, true); l != label.NoLabel {
-						labels.Add(l)
-						continue
-					}
-					// Or the class may be a helper in another package's java_test_suite (its
-					// "<suite>-test-lib"). Depend on that helper library, but only when it actually
-					// declares the class -- a class the production provider doesn't declare may be a
-					// main top-level function, not a test helper, which must not pull the lib in.
-					if l := jr.resolveTestSuiteHelperClass(c, imp, className, ix, from); l != label.NoLabel {
-						labels.Add(l)
-						continue
-					}
-				}
+			if override, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+				addOverride(override)
+				resolvedPackages[pkg] = true
+				continue
 			}
-			continue
-		}
-
-		// Only fall back to class-level resolution when package resolution is ambiguous
-		if ambiguous && len(classesByPackage[imp]) > 0 {
-			jr.lang.logger.Debug().
-				Str("package", imp.Name).
-				Strs("classes", pkgClasses).
-				Stringer("from", from).
-				Msg("package has multiple providers, attempting class-level resolution")
-
-			resolvedAny := false
-			for _, className := range classesByPackage[imp] {
-				// Check for explicit resolve directive for this specific class first
-				if ol, found := findClassRuleWithOverride(c, className); found {
-					labels.Add(simplifyLabel(c.RepoName, ol, from))
-					resolvedAny = true
-					continue
-				}
-
-				l, err := jr.lang.mavenResolver.ResolveClass(className, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
-				if err != nil {
-					jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
-					continue
-				}
-				if l == label.NoLabel {
-					l = jr.resolveSingleClass(c, pc, className, ix, from, isTestRule)
-				}
-				if l == label.NoLabel && isTestRule {
-					l = jr.resolveTestSuiteHelperClass(c, imp, className, ix, from)
-				}
-				if l == label.NoLabel {
-					l, err = jr.resolveMavenWholePackageClass(pc, className)
-					if err != nil {
-						jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
-						continue
-					}
-				}
-				if l != label.NoLabel {
-					labels.Add(simplifyLabel(c.RepoName, l, from))
-					resolvedAny = true
-				}
+			if java.IsStdlib(pkg) {
+				resolvedPackages[pkg] = true
+				continue
 			}
 
-			if !resolvedAny {
+			selected, err := jr.selectProviderImport(c, pc, class, ix, from, isTestRule, isOwnPackage, preferredExistingLabels)
+			if err != nil {
+				jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("ambiguous JVM import")
+				jr.lang.hasHadErrors = true
+				erroredPackages[pkg] = true
+				continue
+			}
+			if selected.Owner.Label == label.NoLabel {
+				if !isOwnPackage {
+					unresolvedByPackage[pkg] = append(unresolvedByPackage[pkg], class.BareOuterClassName())
+				}
+				continue
+			}
+			dependency := selected.Dependency
+			if jr.components != nil {
+				if boundary, contained := jr.components.BoundaryForMember(dependency); contained && boundary == normalizeLabelPreference(from, c.RepoName, from) && classifierFor(c).hasRole(r.Kind(), roleTestSuite) {
+					dependency = label.NoLabel
+				}
+			}
+			if dependency != label.NoLabel && pc.ResolveToJavaExports() {
+				projected := jr.projectImportProviders(c, pc, []resolve.FindResult{selected.Owner}, from, friendPackages, pkg)
+				dependency = projected[0].Label
+			}
+			resolvedPackages[pkg] = true
+			if dependency != label.NoLabel {
+				labels.Add(simplifyLabel(c.RepoName, dependency, from))
+			}
+		}
+		for _, pkg := range requiredPackageNames.SortedSlice() {
+			if unresolved := unresolvedByPackage[pkg]; len(unresolved) > 0 && !resolvedPackages[pkg] && !erroredPackages[pkg] {
+				if jr.lang.mavenResolver != nil {
+					if _, err := jr.lang.mavenResolver.Resolve(pkg, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil {
+						var multipleExternal *maven.MultipleExternalImportsError
+						if errors.As(err, &multipleExternal) {
+							jr.lang.logger.Error().Strs("classes", unresolved).Msg("Append one of the following to BUILD.bazel:")
+							for _, possible := range multipleExternal.PossiblePackages {
+								jr.lang.logger.Error().Msgf("# gazelle:resolve java %s %s", pkg.Name, possible)
+							}
+						}
+					}
+				}
 				jr.lang.logger.Error().
-					Str("package", imp.Name).
-					Strs("classes", pkgClasses).
-					Stringer("from", from).
-					Msg("package has multiple providers and class-level resolution failed for all classes")
+					Str("package", pkg.Name).
+					Str("from rule", from.String()).
+					Strs("classes", unresolved).
+					Msg("Unable to find package for import in any dependency")
 				jr.lang.hasHadErrors = true
 			}
 		}
 	}
 
-	// A class whose package this rule owns is normally assumed to be provided by the rule
-	// itself, so that package is filtered out of requiredPackageNames and the loop above
-	// never visits it. A split package may instead provide that class from another rule.
-	// The generate step keeps such a class in importedClasses precisely because this rule
-	// does not declare it, so resolve it separately.
-	if importedClasses != nil && ownPackageNames != nil {
-		for _, className := range importedClasses.SortedSlice() {
-			if !ownPackageNames.Contains(className.PackageName()) {
-				continue
-			}
-			if jr.ruleDeclaresClass(from, className) {
-				continue
-			}
-			if l := jr.resolveSingleClass(c, pc, className, ix, from, isTestRule); l != label.NoLabel {
-				labels.Add(l)
-			}
+	// Resolve package-only imports (such as wildcard imports) that have no named classes.
+	for _, imp := range requiredPackageNames.SortedSlice() {
+		if namedPackages[imp] {
+			continue
+		}
+		// rules_kotlin supplies the Kotlin standard library implicitly, but Java rules do
+		// not. Only suppress kotlin.* dependencies for targets that contain Kotlin sources.
+		if hasKotlinSources && kotlin.IsStdlib(imp) {
+			continue
+		}
+		if packageOverride, found := resolve.FindRuleWithOverride(
+			c, resolve.ImportSpec{Lang: languageName, Imp: imp.Name}, languageName,
+		); found {
+			addOverride(packageOverride)
+			continue
+		}
+		dep, _ := jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, ownPackageNames, nil, hasKotlinSources, friendPackages)
+		if dep != label.NoLabel {
+			labels.Add(simplifyLabel(c.RepoName, dep, from))
 		}
 	}
 
-	if err := setLabelAttrIncludingExistingValues(r, attrName, labels); err != nil {
-		jr.lang.logger.Error().Err(err).Str("attr", attrName).Stringer("from", from).Msg("invalid label in attribute")
-		jr.lang.hasHadErrors = true
+	if attrName == "deps" && isTestOrFixtureRole(pc, r, isTestRule) && hasKotlinSources {
+		// Exact compiler dependencies disambiguate split-package friends.
+		// Remove covered dependencies only after associate selection.
+		if err := setLabelAttrIncludingExistingValues(r, attrName, labels); err != nil {
+			jr.lang.logger.Error().Err(err).Str("attr", attrName).Stringer("from", from).Msg("invalid label in attribute")
+			jr.lang.hasHadErrors = true
+		}
+	} else {
+		jr.setProviderLabelAttr(c, pc, r, attrName, labels, from, overrides)
 	}
-
+	return overrides
 }
 
 func (jr *Resolver) populatePluginsAttr(c *config.Config, ix *resolve.RuleIndex, resolveInput types.ResolveInput, packageConfig *javaconfig.Config, from label.Label, isTestRule bool, r *rule.Rule) {
@@ -667,28 +783,7 @@ func (jr *Resolver) populatePluginsAttr(c *config.Config, ix *resolve.RuleIndex,
 }
 
 func labelLess(l, r label.Label) bool {
-	// In UTF-8, / sorts before :
-	// We want relative labels to come before absolute ones, so explicitly sort relative before absolute.
-	if l.Relative {
-		if r.Relative {
-			return l.String() < r.String()
-		}
-		return true
-	}
-	if r.Relative {
-		return false
-	}
-	return l.String() < r.String()
-}
-
-func normalizeLabelPreference(l label.Label, repoName string, from label.Label) label.Label {
-	l = l.Abs(from.Repo, from.Pkg)
-	if l.Repo == repoName || l.Repo == from.Repo {
-		l.Repo = ""
-	}
-	l.Relative = false
-	l.Canonical = false
-	return l
+	return sorted_set.LabelLess(l, r)
 }
 
 func simplifyLabel(repoName string, l label.Label, from label.Label) label.Label {
@@ -702,7 +797,99 @@ func simplifyLabel(repoName string, l label.Label, from label.Label) label.Label
 	return l
 }
 
-// Note: This function may modify labels.
+// normalizeLabelPreference gives relative, absolute-current-repository, and
+// explicit-current-repository spellings the same identity for comparison.
+func normalizeLabelPreference(l label.Label, repoName string, from label.Label) label.Label {
+	l = l.Abs(from.Repo, from.Pkg)
+	if l.Repo == repoName || l.Repo == from.Repo {
+		l.Repo = ""
+	}
+	l.Relative = false
+	l.Canonical = false
+	return l
+}
+
+func dedupeFindResults(results []resolve.FindResult, repoName string, from label.Label) []resolve.FindResult {
+	byOwner := make(map[label.Label]*resolve.FindResult)
+	for _, result := range results {
+		key := normalizeLabelPreference(result.Label, repoName, from)
+		if byOwner[key] == nil {
+			byOwner[key] = &resolve.FindResult{Label: key}
+		}
+		for _, embedded := range result.Embeds {
+			byOwner[key].Embeds = appendLabelOnce(byOwner[key].Embeds, normalizeLabelPreference(embedded, repoName, from))
+		}
+	}
+	deduplicated := make([]resolve.FindResult, 0, len(byOwner))
+	for _, result := range byOwner {
+		sort.Slice(result.Embeds, func(i, j int) bool { return sorted_set.LabelLess(result.Embeds[i], result.Embeds[j]) })
+		deduplicated = append(deduplicated, *result)
+	}
+	sort.Slice(deduplicated, func(i, j int) bool { return sorted_set.LabelLess(deduplicated[i].Label, deduplicated[j].Label) })
+	return deduplicated
+}
+
+// collectExistingLabelPreferences snapshots a managed attribute before resolution
+// replaces it. Existing edges are only tie-breakers between otherwise ambiguous
+// exact-class workspace providers; they are not copied into the generated attribute.
+func collectExistingLabelPreferences(r *rule.Rule, attrName, repoName string, from label.Label) map[label.Label]struct{} {
+	return collectLabelPreferences(r.AttrStrings(attrName), repoName, from)
+}
+
+func collectLabelPreferences(labels []string, repoName string, from label.Label) map[label.Label]struct{} {
+	preferences := make(map[label.Label]struct{})
+	for _, raw := range labels {
+		l, err := label.Parse(raw)
+		if err != nil {
+			continue
+		}
+		preferences[normalizeLabelPreference(l, repoName, from)] = struct{}{}
+	}
+	return preferences
+}
+
+// Indexed rules and Resolve callbacks can be different objects. Use the
+// indexed snapshot before either object's managed attributes are rewritten.
+func (jr *Resolver) providerLabelPreferences(r *rule.Rule, attr, repoName string, from label.Label) map[label.Label]struct{} {
+	norm := normalizeLabelPreference(from, repoName, from)
+	if record, found := jr.providerRules[norm]; found {
+		return record.preferences[attr]
+	}
+	if record, found := jr.kotlinConsumers[norm]; found {
+		return record.preferences[attr]
+	}
+	return collectExistingLabelPreferences(r, attr, repoName, from)
+}
+
+func (jr *Resolver) providerFacts(from label.Label, repoName string) generatedProviderFacts {
+	norm := normalizeLabelPreference(from, repoName, from)
+	if record, found := jr.providerRules[norm]; found {
+		return record.facts
+	}
+	if record, found := jr.kotlinConsumers[norm]; found {
+		return record.facts
+	}
+	return generatedProviderFacts{}
+}
+
+func preferredExistingClassCandidate(candidates []label.Label, preferences map[label.Label]struct{}, repoName string, from label.Label) label.Label {
+	matches := make(map[label.Label]label.Label)
+	for _, candidate := range candidates {
+		normalized := normalizeLabelPreference(candidate, repoName, from)
+		if _, preferred := preferences[normalized]; preferred {
+			matches[normalized] = candidate
+		}
+	}
+	if len(matches) != 1 {
+		return label.NoLabel
+	}
+	for _, candidate := range matches {
+		return candidate
+	}
+	return label.NoLabel
+}
+
+// setLabelAttrIncludingExistingValues is reserved for hand-owned attributes such as plugins.
 func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *sorted_set.SortedSet[label.Label]) error {
 	for _, implicitDep := range r.AttrStrings(attrName) {
 		l, err := label.Parse(implicitDep)
@@ -711,6 +898,13 @@ func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *
 		}
 		labels.Add(l)
 	}
+	setManagedLabelAttr(r, attrName, labels)
+	return nil
+}
+
+// setManagedLabelAttr replaces a Gazelle-managed label list with exactly the
+// inferred labels. Gazelle's merge phase preserves values marked with keep.
+func setManagedLabelAttr(r *rule.Rule, attrName string, labels *sorted_set.SortedSet[label.Label]) {
 
 	var exprs []build.Expr
 	if labels.Len() > 0 {
@@ -721,15 +915,15 @@ func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *
 			exprs = append(exprs, &build.StringExpr{Value: l.String()})
 		}
 	}
+	r.DelAttr(attrName)
 	if len(exprs) > 0 {
 		r.SetAttr(attrName, exprs)
 	}
-	return nil
 }
 
 // resolveSinglePackageWithAmbiguity resolves a package import and returns whether there was ambiguity.
 // When ambiguous is true and out is NoLabel, the caller should attempt class-level resolution.
-func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, kotlinSources bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string) (out label.Label, ambiguous bool) {
+func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string, kotlinSources bool, friendPackages *sorted_set.SortedSet[types.PackageName]) (out label.Label, ambiguous bool) {
 	cacheKey := types.NewResolvableJavaPackage(imp, false, false)
 	importSpec := resolve.ImportSpec{Lang: languageName, Imp: cacheKey.String()}
 	if ol, found := resolve.FindRuleWithOverride(c, importSpec, languageName); found {
@@ -737,13 +931,14 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 	}
 
 	matches := ix.FindRulesByImportWithConfig(c, importSpec, languageName)
+	matches = dedupeFindResults(matches, c.RepoName, from)
 
 	if pc.ResolveToJavaExports() {
-		matches = jr.tryResolvingToJavaExport(matches, from)
+		matches = jr.projectImportProviders(c, pc, matches, from, friendPackages, imp)
 	} else {
 		nonExportMatches := make([]resolve.FindResult, 0)
 		for _, match := range matches {
-			if !jr.lang.javaExportIndex.IsJavaExport(match.Label) {
+			if !jr.isPublicBoundary(match.Label) {
 				nonExportMatches = append(nonExportMatches, match)
 			}
 		}
@@ -857,6 +1052,13 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 		return label.NoLabel, false
 	}
 
+	// No package-level provider exists, but generated-code extensions commonly
+	// expose only exact classes through CrossResolve. Signal the caller to take
+	// its class-level path before treating the import as unresolved.
+	if len(pkgClasses) > 0 {
+		return label.NoLabel, true
+	}
+
 	jr.lang.logger.Error().
 		Str("package", imp.Name).
 		Str("from rule", from.String()).
@@ -868,290 +1070,28 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 }
 
 func (jr *Resolver) resolveSinglePackage(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string) (out label.Label) {
-	out, _ = jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, false, ownPackageNames, pkgClasses)
+	out, _ = jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, ownPackageNames, pkgClasses, false, nil)
 	return out
 }
 
-// buildPackageClassIndex lazily builds a class index for a specific package.
-// Only called when package-level resolution is ambiguous (split packages).
-func (jr *Resolver) buildPackageClassIndex(c *config.Config, pkg types.PackageName, ix *resolve.RuleIndex) *packageClassIndex {
-	if pci, ok := jr.classIndex[pkg]; ok {
-		return pci
-	}
-
-	// Find all rules that provide this package
-	cacheKey := types.NewResolvableJavaPackage(pkg, false, false)
-	importSpec := resolve.ImportSpec{Lang: languageName, Imp: cacheKey.String()}
-	matches := ix.FindRulesByImportWithConfig(c, importSpec, languageName)
-
-	// Also check for testonly providers
-	testCacheKey := types.NewResolvableJavaPackage(pkg, true, false)
-	testImportSpec := resolve.ImportSpec{Lang: languageName, Imp: testCacheKey.String()}
-	testMatches := ix.FindRulesByImportWithConfig(c, testImportSpec, languageName)
-	matches = append(matches, testMatches...)
-
-	pci := &packageClassIndex{
-		prod: make(map[string][]label.Label),
-		test: make(map[string][]label.Label),
-	}
-
-	for _, m := range matches {
-		// Try lookup without repo prefix since that's how we store entries
-		cacheLabel := label.New("", m.Label.Pkg, m.Label.Name)
-		info, ok := jr.lang.classExportCache[cacheLabel.String()]
-		if !ok {
-			continue
-		}
-		for _, cls := range info.classes {
-			if cls.PackageName() != pkg {
-				continue
-			}
-			name := cls.BareOuterClassName()
-			if info.testonly {
-				pci.test[name] = append(pci.test[name], m.Label)
-			} else {
-				pci.prod[name] = append(pci.prod[name], m.Label)
-			}
-		}
-	}
-
-	jr.classIndex[pkg] = pci
-	jr.lang.logger.Debug().
-		Str("package", pkg.Name).
-		Int("prod_classes", len(pci.prod)).
-		Int("test_classes", len(pci.test)).
-		Msg("built class index for split package")
-
-	return pci
-}
-
-func (jr *Resolver) resolveSingleClass(c *config.Config, pc *javaconfig.Config, className types.ClassName, ix *resolve.RuleIndex, from label.Label, isTestRule bool) (out label.Label) {
-	imp := className.FullyQualifiedClassName()
-	// Check for manual override first
-	if ol, found := findClassRuleWithOverride(c, className); found {
-		return ol
-	}
-
-	// Build/get the per-package class index
-	pkg := className.PackageName()
-	pci := jr.buildPackageClassIndex(c, pkg, ix)
-	bareClassName := className.BareOuterClassName()
-
-	// Look up candidates - prefer prod classes, but test rules can also use test classes
-	var candidates []label.Label
-	if prodCandidates, ok := pci.prod[bareClassName]; ok {
-		candidates = prodCandidates
-	}
-	if isTestRule {
-		if testCandidates, ok := pci.test[bareClassName]; ok {
-			candidates = append(candidates, testCandidates...)
-		}
-	}
-
-	if len(candidates) == 0 {
-		// No in-repo provider for this class. Mirror Gazelle's index-then-CrossResolve
-		// ordering at class granularity: consult external plugins via the cross-resolver.
-		return jr.resolveClassFromCrossResolver(c, pc, className, ix, from)
-	}
-
-	if len(candidates) == 1 {
-		return simplifyLabel(c.RepoName, candidates[0], from)
-	}
-
-	// Multiple candidates - try java_export narrowing
-	if pc.ResolveToJavaExports() {
-		results := make([]resolve.FindResult, 0, len(candidates))
-		for _, l := range candidates {
-			results = append(results, resolve.FindResult{Label: l})
-		}
-		narrowed := jr.tryResolvingToJavaExport(results, from)
-		if len(narrowed) == 1 {
-			return simplifyLabel(c.RepoName, narrowed[0].Label, from)
-		}
-	}
-
-	// Still ambiguous - log error
-	labels := make([]string, 0, len(candidates))
-	for _, l := range candidates {
-		labels = append(labels, l.String())
-	}
-	sort.Strings(labels)
-
-	jr.lang.logger.Error().
-		Str("class", imp).
-		Strs("targets", labels).
-		Msg("resolveSingleClass found MULTIPLE providers for class")
-
-	return label.NoLabel
-}
-
-// ruleDeclaresClass reports whether the rule at lbl is known (via the class export
-// cache) to provide the outer class of className. It lets the fast path skip
-// cross-resolver probes for classes the resolved in-repo target already owns.
-func (jr *Resolver) ruleDeclaresClass(lbl label.Label, className types.ClassName) bool {
-	cacheLabel := label.New("", lbl.Pkg, lbl.Name)
-	info, ok := jr.lang.classExportCache[cacheLabel.String()]
-	if !ok {
-		return false
-	}
-	for _, cls := range info.classes {
-		if cls.PackageName() == className.PackageName() && cls.BareOuterClassName() == className.BareOuterClassName() {
-			return true
-		}
-	}
-	return false
-}
-
-// resolveTestSuiteHelperClass returns the "<suite>-test-lib" helper library of the lone
-// java_test_suite that provides imp AND declares className, or NoLabel otherwise.
-// java_test_suite moves its non-test sources into a helper library named <suite>-test-lib;
-// a test in another package that imports one of those helpers must depend on it. This mirrors
-// resolveSinglePackageWithAmbiguity's test-suite branch, which only fires when imp has no
-// production provider -- here we cover the case where it has one (a split main/test-suite
-// package), so the package itself resolves to production and only the helper class is missing.
-// The className check guards against false positives: a class the production provider does not
-// declare may be a main top-level function (not registered as a class), which the helper lib
-// does not declare either and must not pull in.
-func (jr *Resolver) resolveTestSuiteHelperClass(c *config.Config, imp types.PackageName, className types.ClassName, ix *resolve.RuleIndex, from label.Label) label.Label {
-	spec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(imp, true, true).String()}
-	matches := ix.FindRulesByImportWithConfig(c, spec, languageName)
-	if len(matches) != 1 {
-		return label.NoLabel
-	}
-	l := matches[0].Label
-	if l == from {
-		return label.NoLabel
-	}
-	l.Name += "-test-lib"
-	if !jr.ruleDeclaresClass(l, className) {
-		return label.NoLabel
-	}
-	return simplifyLabel(c.RepoName, l, from)
-}
-
-// resolveClassFromCrossResolver consults registered Gazelle CrossResolvers for a
-// class-level java import. Because the Java plugin intentionally never registers
-// classes in the global RuleIndex, a class-level FindRulesByImportWithConfig always
-// misses the index and falls through to CrossResolve. This lets external plugins
-// (e.g. proto/wire generators) provide class-level resolutions even when an in-repo
-// target owns the enclosing package (a split package).
-func (jr *Resolver) resolveClassFromCrossResolver(c *config.Config, pc *javaconfig.Config, className types.ClassName, ix *resolve.RuleIndex, from label.Label) label.Label {
-	importSpec := resolve.ImportSpec{Lang: languageName, Imp: className.FullyQualifiedClassName()}
-	matches := ix.FindRulesByImportWithConfig(c, importSpec, languageName)
-	if len(matches) == 0 {
-		return label.NoLabel
-	}
-
-	if pc.ResolveToJavaExports() {
-		matches = jr.tryResolvingToJavaExport(matches, from)
-	}
-
-	candidates := sorted_set.NewSortedSetFn[label.Label]([]label.Label{}, sorted_set.LabelLess)
-	for _, m := range matches {
-		candidates.Add(m.Label)
-	}
-
-	if candidates.Len() == 1 {
-		return simplifyLabel(c.RepoName, candidates.SortedSlice()[0], from)
-	}
-
-	labelStrings := make([]string, 0, candidates.Len())
-	for _, l := range candidates.SortedSlice() {
-		labelStrings = append(labelStrings, l.String())
-	}
-	jr.lang.logger.Error().
-		Str("class", className.FullyQualifiedClassName()).
-		Strs("targets", labelStrings).
-		Msg("cross-resolver returned multiple providers for class")
-	return label.NoLabel
-}
-
-// tryResolvingToJavaExport attempts to narrow down a list of resolution candidates by preferring java_export targets when appropriate.
-// A dependency will be resolved to a `java_export` target when the following are all true.
-//   - The dependency is contained in a java_export target, and
-//   - There is exactly one java_export target that contains the dependency, and
-//   - That java_export does not export the target under consideration (`from`).
-//
-// Returns a subset of `results`, either by picking an appropriate `java_export`, or by eliminating ineligible `java_export`s.
-// The program will issue a fatal error if it finds that more than one java_export contains the required dependency.
-func (jr *Resolver) tryResolvingToJavaExport(results []resolve.FindResult, from label.Label) []resolve.FindResult {
-	coveredByTheSameExport := func(one, other label.Label) bool {
-		oneExport, oneIsCoveredByExport := jr.lang.javaExportIndex.IsExportedByJavaExport(one)
-		otherExport, otherIsCoveredByExport := jr.lang.javaExportIndex.IsExportedByJavaExport(other)
-
-		if !oneIsCoveredByExport && !otherIsCoveredByExport {
-			return true
-		} else if oneIsCoveredByExport && otherIsCoveredByExport {
-			return oneExport.Label == otherExport.Label
-		}
-		return false
-	}
-
-	var javaExportsThatCoverThisDep []resolve.FindResult
-	var nonJavaExportResults []resolve.FindResult
-	for _, result := range results {
-		if jr.lang.javaExportIndex.IsJavaExport(result.Label) {
-			javaExportsThatCoverThisDep = append(javaExportsThatCoverThisDep, result)
-		} else {
-			if !coveredByTheSameExport(from, result.Label) {
-				dependencyExporter, dependencyIsCovered := jr.lang.javaExportIndex.IsExportedByJavaExport(result.Label)
-				if dependencyIsCovered {
-					javaExportsThatCoverThisDep = append(javaExportsThatCoverThisDep, resolve.FindResult{Label: dependencyExporter.Label})
-				}
-			}
-			nonJavaExportResults = append(nonJavaExportResults, result)
-		}
-	}
-
-	if len(javaExportsThatCoverThisDep) == 0 {
+// tryResolvingToJavaExport projects declaration providers onto their owning
+// publications or explicit API forwarders. Internal edges retain their
+// providers to avoid cycles, and distinct uncovered providers remain candidates.
+func (jr *Resolver) tryResolvingToJavaExport(results []resolve.FindResult, repoName string, from label.Label) []resolve.FindResult {
+	if jr.components == nil {
 		return results
-	} else if len(javaExportsThatCoverThisDep) == 1 {
-		return javaExportsThatCoverThisDep
-	} else if len(javaExportsThatCoverThisDep) > 1 {
-		var exportStrings []string
-		for _, exportResult := range javaExportsThatCoverThisDep {
-			exportStrings = append(exportStrings, exportResult.Label.String())
-		}
-		jr.lang.logger.Fatal().
-			Str("rule", from.Pkg).
-			Strs("java_exports", exportStrings).
-			Msg("resolveSinglePackage found MULTIPLE java_export targets exporting this rule")
 	}
-
-	// If we don't find any relevant java_export, resolve normally.
-	return nonJavaExportResults
+	return jr.projectProviders(results, repoName, from)
 }
 
 func isJvmLibrary(c *config.Config, kind string) bool {
-	return isJavaLibrary(c, kind) || isKotlinLibrary(kind)
+	return classifierFor(c).hasRole(kind, roleJvmLibrary)
 }
 
-func isJavaLibrary(c *config.Config, kind string) bool {
-	return kind == "java_library" || isJavaProtoLibrary(c, kind)
-}
-
-func isKotlinLibrary(kind string) bool {
-	return kind == "kt_jvm_library"
+func isKotlinLibrary(c *config.Config, kind string) bool {
+	return classifierFor(c).hasRole(kind, roleKotlin)
 }
 
 func isJavaProtoLibrary(c *config.Config, kind string) bool {
-	javaProtoLibrary := "java_proto_library"
-	javaGrpcLibrary := "java_grpc_library"
-
-	// Check if this kind is mapped FROM a proto library via map_kind
-	for _, mappedKind := range c.KindMap {
-		if mappedKind.KindName == kind {
-			if mappedKind.FromKind == javaProtoLibrary {
-				javaProtoLibrary = kind
-				break
-			}
-
-			if mappedKind.FromKind == javaGrpcLibrary {
-				javaGrpcLibrary = kind
-				break
-			}
-		}
-	}
-
-	return kind == javaProtoLibrary || kind == javaGrpcLibrary
+	return classifierFor(c).hasRole(kind, roleProto)
 }

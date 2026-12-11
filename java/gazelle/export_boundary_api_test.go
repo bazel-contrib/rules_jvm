@@ -75,12 +75,12 @@ func TestResolveToJavaExport(t *testing.T) {
 		"source-bearing kotlin export": {
 			boundaryKind: "kt_jvm_export",
 			srcs:         []string{"Boundary.kt"},
-			want:         label.New("", "", "dep_java_library"),
+			want:         label.New("", "", "boundary"),
 		},
 		"computed kotlin sources": {
 			boundaryKind: "kt_jvm_export",
 			computedSrcs: true,
-			want:         label.New("", "", "dep_java_library"),
+			want:         label.New("", "", "boundary"),
 		},
 		"no export": {
 			want: label.New("", "", "dep_java_library"),
@@ -128,11 +128,14 @@ func TestResolveToJavaExport(t *testing.T) {
 				protoLibrary("dep_proto", "com.example.dep"),
 				protoLibrary("consumer_proto", "com.example.consumer"),
 			}
-			javaLanguage.GenerateRules(language.GenerateArgs{
+			generated := javaLanguage.GenerateRules(language.GenerateArgs{
 				Config:   c,
 				File:     f,
 				OtherGen: protoRules,
 			})
+			for _, r := range append(f.Rules, generated.Gen...) {
+				javaLanguage.Imports(c, r, f)
+			}
 			javaLanguage.(language.LifecycleManager).DoneGeneratingRules()
 
 			candidate := resolve.FindResult{Label: label.New("", "", "dep_java_library")}

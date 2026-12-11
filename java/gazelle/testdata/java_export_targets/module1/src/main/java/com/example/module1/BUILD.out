@@ -11,10 +11,7 @@ java_export(
 java_library(
     name = "module1",
     srcs = ["Module1.java"],
-    visibility = [
-        "//module1/src/main/java/com/example/module1:__pkg__",
-        "//module1/src/main/java/com/example/module1/foo:__pkg__",
-    ],
+    visibility = ["//module1/src/main/java/com/example/module1:__pkg__"],
     exports = ["//module1/src/main/java/com/example/module1/foo"],
     deps = ["//module1/src/main/java/com/example/module1/foo"],
 )

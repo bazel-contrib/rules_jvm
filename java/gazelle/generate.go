@@ -17,6 +17,7 @@ import (
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
 	privateproto "github.com/bazel-contrib/rules_jvm/java/gazelle/private/proto"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/provider"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
@@ -127,7 +128,21 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 	}
 	defer func() {
 		kinds := classifierFor(args.Config)
-		for _, r := range res.Gen {
+		for i, r := range res.Gen {
+			r.SetPrivateAttr(providerImportsKey, res.Imports[i])
+			if r.PrivateAttr(providerFactsKey) == nil {
+				sourceSet := productionSourceSet
+				if ruleIsTestOnly(r) {
+					sourceSet = supportSourceSet
+				}
+				if isTestRuleKind(args.Config, cfg, r.Kind()) {
+					sourceSet = testSourceSet
+				}
+				r.SetPrivateAttr(providerFactsKey, generatedProviderFacts{kind: r.Kind(), sourceSet: sourceSet})
+			}
+			facts := r.PrivateAttr(providerFactsKey).(generatedProviderFacts)
+			facts.plannedDeps = slices.Clone(r.AttrStrings("deps"))
+			r.SetPrivateAttr(providerFactsKey, facts)
 			if kinds.hasRole(r.Kind(), roleSourceLibrary) {
 				copyExistingVisibility(args.File, r)
 			}
@@ -518,10 +533,11 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 					&res,
 				)
 				suite = res.Gen[len(res.Gen)-1]
-				// Cache the helper classes under the "<suite>-test-lib" target that
-				// java_test_suite creates. The resolver consults this so it only depends on
-				// the helper lib for classes it actually declares; a class the production
-				// provider doesn't declare may be a main top-level function, not a test helper.
+				// Record the helper classes on the suite rule so the provider graph can
+				// register its "<suite>-test-lib" helper library. The resolver consults this
+				// so it only depends on the helper lib for classes it actually declares; a
+				// class the production provider doesn't declare may be a main top-level
+				// function, not a test helper.
 				if testHelperJavaFiles.Len() > 0 {
 					helperClassSet := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 					for _, tf := range testHelperJavaFiles.SortedSlice() {
@@ -530,11 +546,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 						}
 					}
 					helperClassSet.AddAll(testHelperDeclaredClasses)
-					helperLabel := label.New("", args.Rel, testHelperLibname(suiteName))
-					l.classExportCache[helperLabel.String()] = classExportInfo{
-						classes:  helperClassSet.SortedSlice(),
-						testonly: true,
-					}
+					suite.SetPrivateAttr(testSuiteHelperClassesKey, helperClassSet.SortedSlice())
 				}
 			}
 			for _, name := range []string{cfg.MapLibraryName(dirname), testHelperLibname(suiteName)} {
@@ -940,6 +952,7 @@ func (l *javaLang) emitPlannedSourceLibraries(args language.GenerateArgs, cfg *j
 			Name:                    name,
 			Srcs:                    unit.Files(),
 			SourceSet:               unit.SourceSet(),
+			ComponentID:             provider.ComponentID(plan.Root() + ":" + string(unit.SourceSet())),
 			SourceFacts:             unit.Facts(),
 			ResourcesDirectRefs:     resourcesDirectRefs,
 			ResourcesRuntimeDep:     resourcesRuntimeDep,
@@ -1099,10 +1112,6 @@ func generateProtoLibraries(l *javaLang, args language.GenerateArgs, log zerolog
 			classes := protoClasses.SortedSlice()
 			rjl.SetPrivateAttr(classesKey, classes)
 			ruleLabel := label.New("", args.Rel, jlName)
-			l.classExportCache[ruleLabel.String()] = classExportInfo{
-				classes:  classes,
-				testonly: false,
-			}
 			classNames := make([]string, 0, len(classes))
 			for _, c := range classes {
 				classNames = append(classNames, c.BareOuterClassName())
@@ -1434,6 +1443,7 @@ type generateJavaLibraryArgs struct {
 	TestOnly                bool
 	Dependencies            []string
 	SourceSet               compilation.SourceSet
+	ComponentID             provider.ComponentID
 	SourceFacts             []compilation.SourceFacts
 }
 
@@ -1498,6 +1508,18 @@ func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	args.LibraryKind = generatedLibraryKind(args.File, args.Name, args.LibraryKind, kinds)
 	transitionExistingLibraryKind(args.File, args.Name, args.LibraryKind, kinds)
 	r := rule.NewRule(args.LibraryKind, args.Name)
+	sourceSet := args.SourceSet
+	if sourceSet == "" {
+		sourceSet = productionSourceSet
+		if args.TestOnly {
+			sourceSet = supportSourceSet
+		}
+	}
+	facts := generatedProviderFacts{kind: args.LibraryKind, sourceSet: sourceSet, component: args.ComponentID, sources: args.SourceFacts, plannedDeps: slices.Clone(args.Dependencies)}
+	if args.ExternalExportedClasses != nil {
+		facts.publicAPI = args.ExternalExportedClasses.SortedSlice()
+	}
+	r.SetPrivateAttr(providerFactsKey, facts)
 
 	if plugins := l.collectExistingLabelAttr(args.Name, "plugins", args.File); plugins.Len() > 0 {
 		r.SetAttr("plugins", labelsToStrings(plugins.SortedSlice()))
@@ -1558,14 +1580,6 @@ func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	if args.ExportedClasses != nil {
 		classes := args.ExportedClasses.SortedSlice()
 		r.SetPrivateAttr(classesKey, classes)
-		if l.classExportCache != nil {
-			// Cache the classes for class-level resolution during the resolve phase
-			ruleLabel := label.New("", args.Rel, args.Name)
-			l.classExportCache[ruleLabel.String()] = classExportInfo{
-				classes:  classes,
-				testonly: args.TestOnly,
-			}
-		}
 	}
 	args.Result.Gen = append(args.Result.Gen, r)
 
@@ -1593,10 +1607,6 @@ func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 		AnnotationProcessors: args.AnnotationProcessors,
 	}
 	args.Result.Imports = append(args.Result.Imports, resolveInput)
-
-	if l.javaExportIndex != nil && args.Config.ResolveToJavaExports() {
-		l.javaExportIndex.RecordRuleWithResolveInput(args.File, r, resolveInput)
-	}
 }
 
 func clearExistingTestOnly(file *rule.File, name string) {

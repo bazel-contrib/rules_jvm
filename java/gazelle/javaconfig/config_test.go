@@ -6,6 +6,30 @@ import (
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
 )
 
+func TestWithExcludedArtifactsPreservesSamePackageConfig(t *testing.T) {
+	cfg := javaconfig.New(".")
+	cfg.SetSourcesetRoot("module/src/main")
+	cfg.SetStripResourcesPrefix("resources")
+	cfg.SetResolveToJavaExports(false)
+	if err := cfg.SetModuleGranularity("scc"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.AddExcludedArtifact("@maven//:existing")
+	copy := cfg.WithExcludedArtifacts([]string{"@maven//:publication"})
+	if copy.SourcesetRoot() != cfg.SourcesetRoot() || copy.StripResourcesPrefix() != cfg.StripResourcesPrefix() ||
+		!copy.IsModuleRoot() || copy.ResolveToJavaExports() {
+		t.Fatal("resolution copy lost package-local settings")
+	}
+	for _, label := range []string{"@maven//:existing", "@maven//:publication"} {
+		if _, found := copy.ExcludedArtifacts()[label]; !found {
+			t.Errorf("missing excluded artifact %s from resolution copy", label)
+		}
+	}
+	if _, found := cfg.ExcludedArtifacts()["@maven//:publication"]; found {
+		t.Error("resolution copy changed the original exclusions")
+	}
+}
+
 func TestDefaultTestSuffixes(t *testing.T) {
 	for file, want := range map[string]bool{
 		"":                    false,

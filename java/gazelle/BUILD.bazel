@@ -16,6 +16,11 @@ go_library(
         "generate.go",
         "kind_classifier.go",
         "lang.go",
+        "provider_candidates.go",
+        "provider_facts.go",
+        "provider_graph.go",
+        "provider_projection.go",
+        "provider_selection.go",
         "resolve.go",
         "resolve_associates.go",
         "resolve_directives.go",
@@ -24,14 +29,16 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//java/gazelle/javaconfig",
+        "//java/gazelle/private/candidates",
         "//java/gazelle/private/compilation",
+        "//java/gazelle/private/component",
         "//java/gazelle/private/java",
-        "//java/gazelle/private/java_export_index",
         "//java/gazelle/private/javaparser",
         "//java/gazelle/private/kotlin",
         "//java/gazelle/private/logconfig",
         "//java/gazelle/private/maven",
         "//java/gazelle/private/proto",
+        "//java/gazelle/private/provider",
         "//java/gazelle/private/sorted_multiset",
         "//java/gazelle/private/sorted_set",
         "//java/gazelle/private/types",
@@ -86,6 +93,36 @@ go_test(
 )
 
 go_test(
+    name = "provider_facts_test",
+    size = "small",
+    srcs = ["provider_facts_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
+        "//java/gazelle/private/types",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
+    name = "provider_selection_test",
+    size = "small",
+    srcs = ["provider_selection_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/types",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//resolve",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
     name = "lang_test",
     size = "small",
     srcs = ["lang_test.go"],
@@ -126,6 +163,8 @@ go_test(
         "lang_test.go",
         "maven_prefix_fallback_test.go",
         "outer_class_override_test.go",
+        "provider_facts_test.go",
+        "provider_selection_test.go",
         "resolve_directives_test.go",
         "resolve_split_test.go",
         "resolve_test.go",

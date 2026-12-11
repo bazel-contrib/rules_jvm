@@ -1,0 +1,832 @@
+package gazelle
+
+import (
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/component"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/provider"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
+	"github.com/bazelbuild/bazel-gazelle/config"
+	"github.com/bazelbuild/bazel-gazelle/label"
+	"github.com/bazelbuild/bazel-gazelle/resolve"
+	"github.com/bazelbuild/bazel-gazelle/rule"
+	"github.com/bazelbuild/buildtools/build"
+)
+
+// Native export macros have a documented compiler target. Mapped producers
+// need their own contract; semantic kind alone does not establish this label.
+func (jr *Resolver) nativeExportCompiler(record providerRule, from label.Label) (label.Label, bool) {
+	if len(record.rule.AttrStrings("srcs")) == 0 {
+		return label.NoLabel, false
+	}
+	return jr.nativeExportSourceLibrary(record, from)
+}
+
+// Native exports expose the unmerged source library even without direct sources.
+func (jr *Resolver) nativeExportSourceLibrary(record providerRule, from label.Label) (label.Label, bool) {
+	actual := record.facts.kind
+	if actual != "java_export" && actual != "kt_jvm_export" {
+		return label.NoLabel, false
+	}
+	if !jr.nativeCompilerContract(record, actual) {
+		return label.NoLabel, false
+	}
+	return label.New(from.Repo, from.Pkg, from.Name+"-lib"), true
+}
+
+func kotlinSeed(record providerRule, compiler label.Label) provider.ModuleNameSeed {
+	r := record.rule
+	if name := r.AttrString("module_name"); name != "" {
+		return provider.ModuleNameSeed{Name: name, Provenance: "explicit"}
+	}
+	pc := configFor(record.config, compiler.Pkg)
+	if pc != nil {
+		if pc.ModuleGranularity() == "scc" {
+			return provider.ModuleNameSeed{Name: strings.ReplaceAll(compiler.Pkg, "/", "_"), Provenance: "scc"}
+		}
+	}
+	if r.Attr("associates") != nil {
+		return provider.ModuleNameSeed{}
+	}
+	if kindSpecs[record.facts.kind].roles&roleExport != 0 {
+		if coordinates, ok := literalMavenCoordinates(r); ok {
+			parts := strings.Split(coordinates, ":")
+			return provider.ModuleNameSeed{Name: parts[1], Provenance: "maven-artifact"}
+		}
+	}
+	name := defaultKotlinModuleName(compiler)
+	return provider.ModuleNameSeed{Name: name, Provenance: "label-default"}
+}
+
+func defaultKotlinModuleName(lbl label.Label) string {
+	name := strings.ReplaceAll(lbl.Name, "/", "_")
+	if lbl.Pkg != "" {
+		return strings.ReplaceAll(lbl.Pkg, "/", "_") + "-" + name
+	}
+	return name
+}
+
+func kotlinModuleID(pc *javaconfig.Config, lbl label.Label) provider.KotlinIdentity {
+	if pc != nil {
+		if gran := pc.ModuleGranularity(); gran == "scc" || gran == "module" {
+			root := lbl.Pkg
+			if pc.SourcesetRoot() != "" {
+				root = path.Clean(pc.SourcesetRoot())
+			}
+			return provider.KotlinIdentity(gran + ":" + root)
+		}
+	}
+	return provider.KotlinIdentity("target:" + lbl.String())
+}
+
+func literalMavenCoordinates(r *rule.Rule) (string, bool) {
+	expr := r.Attr("maven_coordinates")
+	if formatted, ok := expr.(*build.BinaryExpr); ok && formatted.Op == "%" {
+		expr = formatted.X
+	}
+	value, ok := expr.(*build.StringExpr)
+	if !ok {
+		return "", false
+	}
+	parts := strings.Split(value.Value, ":")
+	return value.Value, len(parts) >= 3 && parts[0] != "" && parts[1] != "" && !strings.Contains(strings.Join(parts[:2], ":"), "%")
+}
+
+// Snapshot merged rules before resolution mutates their attributes.
+func (jr *Resolver) ensureProviders(c *config.Config) {
+	if jr.components != nil || jr.providersFailed {
+		return
+	}
+	jr.inferredProviderDependencies, jr.providerPublications, jr.forwardedAPIs = nil, nil, nil
+	jr.loadFixerTables = nil
+	if len(jr.providerRules) == 0 {
+		return
+	}
+	var providers, testHelpers []provider.Provider
+	var edges []component.Edge
+	labels := make([]label.Label, 0, len(jr.providerRules))
+	for lbl := range jr.providerRules {
+		labels = append(labels, lbl)
+	}
+	slices.SortFunc(labels, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
+	containment := make(map[label.Label][]label.Label)
+	for _, lbl := range labels {
+		record := jr.providerRules[lbl]
+		r := record.rule
+		facts := record.facts
+		input, compiler, nativeExport := jr.providerInput(record, lbl)
+		if kindSpecs[facts.kind].roles&roleTestSuite != 0 {
+			if helper, found := jr.testSuiteHelperProvider(record, lbl); found {
+				testHelpers = append(testHelpers, helper)
+				edges = append(edges, component.Edge{From: lbl, To: helper.Label(), Kind: component.Containment})
+			}
+		}
+		p, err := provider.NewProvider(input)
+		if err != nil {
+			jr.lang.logger.Error().Err(err).Msg("could not record JVM provider")
+			jr.lang.hasHadErrors = true
+			jr.providersFailed = true
+			return
+		}
+		providers = append(providers, p)
+		if nativeExport {
+			inner := input
+			inner.Label = compiler
+			inner.Kind = "java_library"
+			inner.TopLevelClasses, inner.NestedClasses, inner.Packages, inner.PublicAPIClasses, inner.Embeds = nil, nil, nil, nil, nil
+			inner.DirectKotlinCompilation = facts.kind == "kt_jvm_export"
+			if inner.DirectKotlinCompilation {
+				inner.Kind = "kt_jvm_library"
+			}
+			p, err := provider.NewProvider(inner)
+			if err != nil {
+				jr.lang.logger.Error().Err(err).Msg("could not record native export compiler")
+				jr.lang.hasHadErrors = true
+				jr.providersFailed = true
+				return
+			}
+			providers = append(providers, p)
+			edges = append(edges, component.Edge{From: lbl, To: compiler, Kind: component.Containment})
+		}
+		isBoundary := kindSpecs[facts.kind].roles&roleExport != 0
+		for attr, kind := range map[string]component.EdgeKind{"deps": component.Dependency, "exports": component.Export, "runtime_deps": component.Runtime, "associates": component.Associate, "kotlin_associates": component.Associate, "embed": component.Embed} {
+			for _, to := range ruleLabelAttrs(r, attr, lbl) {
+				to = normalizeLabelPreference(to, c.RepoName, lbl)
+				edgeKind := kind
+				if isBoundary && len(r.AttrStrings("srcs")) == 0 && (attr == "deps" || attr == "exports") {
+					target, exists := jr.providerRules[to]
+					if exists && kindSpecs[target.facts.kind].roles&roleExport != 0 {
+						edgeKind = component.ReExport
+					} else if exists && len(target.rule.AttrStrings("srcs")) > 0 {
+						containment[to] = append(containment[to], lbl)
+					}
+				}
+				edges = append(edges, component.Edge{From: lbl, To: to, Kind: edgeKind})
+			}
+		}
+	}
+	for member, boundaries := range containment {
+		slices.SortFunc(boundaries, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
+		boundaries = slices.Compact(boundaries)
+		// Shared publications remain export edges, without inventing one owner.
+		if len(boundaries) == 1 {
+			edges = append(edges, component.Edge{From: boundaries[0], To: member, Kind: component.Containment})
+		}
+	}
+	registry, err := registryWithTestSuiteHelpers(providers, testHelpers)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("could not build JVM provider registry")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+	for _, p := range registry.Providers() {
+		for _, class := range p.PublicAPIClasses() {
+			for _, owner := range registry.ProvidersForClass(class) {
+				if owner.Label() != p.Label() {
+					edges = append(edges, component.Edge{From: p.Label(), To: owner.Label(), Kind: component.PublicAPI})
+				}
+			}
+		}
+	}
+	graph, err := component.Build(component.BuildRequest{RepoName: c.RepoName, Registry: registry, Edges: edges})
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("could not build JVM component graph")
+		jr.lang.hasHadErrors = true
+		jr.providersFailed = true
+		return
+	}
+	jr.components = &graph
+	// Exclusions need fresh cross-package imports before Resolve mutates deps.
+	// Publish the complete dependency graph before querying bundled ownership.
+	inferred := make(map[label.Label][]label.Label)
+	for _, lbl := range labels {
+		inferred[lbl] = jr.inferProviderDependencies(registry, lbl, jr.providerRules[lbl])
+	}
+	jr.inferredProviderDependencies = inferred
+}
+
+func (jr *Resolver) providerInput(record providerRule, lbl label.Label) (provider.ProviderInput, label.Label, bool) {
+	r := record.rule
+	facts := record.facts
+	if facts.sourceSet == "" {
+		facts.sourceSet = productionSourceSet
+	}
+	input := provider.ProviderInput{Label: lbl, Kind: facts.kind, SourceSet: facts.sourceSet, Provenance: provider.Source,
+		ComponentID: facts.component, PublicAPIClasses: slices.Clone(facts.publicAPI)}
+	if kindSpecs[facts.kind].roles&roleKotlin != 0 && r.AttrString("module_name") != "" {
+		input.ModuleNameSeed = kotlinSeed(record, lbl)
+	}
+	if pkgs, ok := r.PrivateAttr(packagesKey).([]types.ResolvableJavaPackage); ok {
+		for _, pkg := range pkgs {
+			input.Packages = append(input.Packages, pkg.PackageName())
+		}
+	}
+	classes, _ := r.PrivateAttr(classesKey).([]types.ClassName)
+	if len(facts.sources) > 0 {
+		input.Packages, input.PublicAPIClasses = nil, nil
+		classes = nil
+	}
+	for _, source := range facts.sources {
+		input.Packages = append(input.Packages, source.PackageName())
+		classes = append(classes, source.DeclaredClasses()...)
+		input.PublicAPIClasses = append(input.PublicAPIClasses, source.ExportedClasses()...)
+		if source.HasInternalDeclarations() {
+			input.HasInternalDeclarations = true
+		}
+		for name := range source.PerClassMetadata() {
+			if slices.ContainsFunc(classes, func(class types.ClassName) bool { return class.FullyQualifiedClassName() == name }) {
+				continue
+			}
+			classes = append(classes, types.NewClassName(source.PackageName(), strings.TrimPrefix(name, source.PackageName().Name+".")))
+		}
+	}
+	if kindSpecs[facts.kind].roles&roleTestSuite != 0 {
+		classes = nil
+	}
+	for _, class := range classes {
+		if class.FullyQualifiedClassName() == class.FullyQualifiedOuterClassName() {
+			input.TopLevelClasses = append(input.TopLevelClasses, class)
+		} else {
+			input.NestedClasses = append(input.NestedClasses, class)
+		}
+	}
+	for _, embed := range jr.Embeds(r, lbl) {
+		if embed != lbl {
+			input.Embeds = append(input.Embeds, embed)
+		}
+	}
+	compiler, nativeExport := jr.nativeExportCompiler(record, lbl)
+	nativeKind := facts.kind
+	input.DirectKotlinCompilation = nativeKind == "kt_jvm_library" && jr.nativeCompilerContract(record, nativeKind) && len(r.AttrStrings("srcs")) > 0
+	if input.DirectKotlinCompilation || (nativeExport && facts.kind == "kt_jvm_export") {
+		if !nativeExport {
+			compiler = lbl
+		}
+		input.ModuleNameSeed = kotlinSeed(record, compiler)
+	}
+	if input.DirectKotlinCompilation || (nativeExport && facts.kind == "kt_jvm_export") || kindSpecs[facts.kind].roles&roleKotlin != 0 {
+		target := lbl
+		if nativeExport {
+			target = compiler
+		}
+		if cfgs, ok := record.config.Exts[languageName].(javaconfig.Configs); ok {
+			input.KotlinIdentity = kotlinModuleID(cfgs[target.Pkg], target)
+		}
+	}
+	return input, compiler, nativeExport
+}
+
+func (jr *Resolver) testSuiteHelperProvider(record providerRule, lbl label.Label) (provider.Provider, bool) {
+	helperClasses, ok := record.rule.PrivateAttr(testSuiteHelperClassesKey).([]types.ClassName)
+	if !ok || len(helperClasses) == 0 {
+		return provider.Provider{}, false
+	}
+	helperLabel := label.New(lbl.Repo, lbl.Pkg, testHelperLibname(lbl.Name))
+	helper := provider.ProviderInput{Label: helperLabel, Kind: "java_library", SourceSet: supportSourceSet,
+		Provenance: provider.Source, TopLevelClasses: helperClasses}
+	for _, class := range helperClasses {
+		helper.Packages = append(helper.Packages, class.PackageName())
+	}
+	p, err := provider.NewProvider(helper)
+	if err != nil {
+		jr.lang.logger.Error().Err(err).Msg("could not record test suite helpers")
+		jr.lang.hasHadErrors = true
+		return provider.Provider{}, false
+	}
+	return p, true
+}
+
+func registryWithTestSuiteHelpers(providers, helpers []provider.Provider) (provider.Registry, error) {
+	registry, err := provider.NewRegistry(providers)
+	if err != nil {
+		return provider.Registry{}, err
+	}
+	count := len(providers)
+	for _, helper := range helpers {
+		existing, found := registry.Provider(helper.Label())
+		sameHelper := found && existing.SourceSet() == supportSourceSet && kindSpecs[existing.Kind()].roles&roleSourceLibrary != 0
+		// Retained sources own compiler and declaration facts. A matching name
+		// alone cannot establish that cached suite classes describe that library.
+		for _, class := range helper.TopLevelClasses() {
+			sameHelper = sameHelper && slices.ContainsFunc(registry.ProvidersForClass(class), func(p provider.Provider) bool {
+				return p.Label() == helper.Label()
+			})
+		}
+		if !sameHelper {
+			providers = append(providers, helper)
+		}
+	}
+	if len(providers) == count {
+		return registry, nil
+	}
+	return provider.NewRegistry(providers)
+}
+
+func (jr *Resolver) inferProviderDependencies(registry provider.Registry, from label.Label, record providerRule) []label.Label {
+	deps, _ := jr.inferRuleDependenciesWithOverrides(registry, from, record, nil, false)
+	return deps
+}
+
+func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registry, from label.Label, record providerRule, friendPackages *sorted_set.SortedSet[types.PackageName], includeResolveInput bool) ([]label.Label, map[label.Label]bool) {
+	input := types.ResolveInput{
+		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}
+	for _, source := range record.facts.sources {
+		for _, pkg := range source.ImportedPackages() {
+			input.ImportedPackageNames.Add(pkg)
+		}
+		for _, class := range source.ImportedClasses() {
+			input.ImportedClasses.Add(class)
+		}
+	}
+	if includeResolveInput {
+		if resolveInput, ok := record.rule.PrivateAttr(providerImportsKey).(types.ResolveInput); ok {
+			if resolveInput.ImportedPackageNames != nil {
+				for _, pkg := range resolveInput.ImportedPackageNames.SortedSlice() {
+					input.ImportedPackageNames.Add(pkg)
+				}
+			}
+			if resolveInput.ImportedClasses != nil {
+				for _, class := range resolveInput.ImportedClasses.SortedSlice() {
+					input.ImportedClasses.Add(class)
+				}
+			}
+		}
+	}
+	return jr.inferDependenciesForInput(registry, from, record, "deps", input, friendPackages)
+}
+
+func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from label.Label, record providerRule, attr string, input types.ResolveInput, friendPackages *sorted_set.SortedSet[types.PackageName]) ([]label.Label, map[label.Label]bool) {
+	explicit, input := exportDependencies(record.config, from, nil, input)
+	overrides := make(map[label.Label]bool, len(explicit))
+	for _, lbl := range explicit {
+		overrides[normalizeLabelPreference(lbl, record.config.RepoName, from)] = true
+	}
+	dependencies := sorted_set.NewSortedSetFn(explicit, sorted_set.LabelLess)
+	pc := configFor(record.config, from.Pkg)
+	if friendPackages != nil && pc != nil && jr.components != nil {
+		pc = jr.configWithoutProviderArtifact(pc, from)
+		if pc != nil && pc.SourcesetRoot() != "" {
+			root := path.Clean(pc.SourcesetRoot())
+			if base := path.Base(root); base == "test" || base == "testFixtures" {
+				configs, _ := record.config.Exts[languageName].(javaconfig.Configs)
+				mainRoot := path.Join(path.Dir(root), "main")
+				var pubs []label.Label
+				for _, mainLbl := range jr.providersForSourcesetRoot(configs, mainRoot) {
+					pubs = append(pubs, jr.publicationsForProvider(mainLbl, true)...)
+				}
+				pc = jr.excludePublicationArtifacts(pc, pubs)
+			}
+		}
+	}
+	var preferences map[label.Label]struct{}
+	if record.preferences != nil {
+		preferences = record.preferences[attr]
+	}
+	if preferences == nil && record.rule != nil && record.config != nil {
+		preferences = collectExistingLabelPreferences(record.rule, attr, record.config.RepoName, from)
+	}
+	var plannedLabels map[label.Label]struct{}
+	if record.config != nil && len(record.facts.plannedDeps) > 0 {
+		plannedLabels = collectLabelPreferences(record.facts.plannedDeps, record.config.RepoName, from)
+	}
+	addOwner := func(owners []provider.Provider, importedPkg types.PackageName, allowDisambiguation bool) {
+		filtered := make([]provider.Provider, 0, len(owners))
+		hasSelf := false
+		for _, p := range owners {
+			if friendPackages != nil {
+				if p.Label() == from || p.SourceSet() != productionSourceSet {
+					continue
+				}
+			} else if record.facts.sourceSet == productionSourceSet && p.SourceSet() != productionSourceSet {
+				continue
+			}
+			if p.Label() == from {
+				hasSelf = true
+			}
+			filtered = append(filtered, p)
+		}
+		if len(filtered) == 0 || hasSelf {
+			return
+		}
+		var owner label.Label
+		if len(filtered) == 1 {
+			owner = filtered[0].Label()
+		} else if allowDisambiguation {
+			var planned []label.Label
+			if len(plannedLabels) > 0 {
+				for _, p := range filtered {
+					if _, found := plannedLabels[normalizeLabelPreference(p.Label(), record.config.RepoName, from)]; found {
+						planned = append(planned, p.Label())
+					}
+				}
+			}
+			if len(planned) == 1 {
+				owner = planned[0]
+			} else if len(planned) == 0 && len(preferences) > 0 {
+				candidateLabels := make([]label.Label, 0, len(filtered))
+				for _, p := range filtered {
+					candidateLabels = append(candidateLabels, p.Label())
+				}
+				owner = jr.preferredExistingProviderCandidate(candidateLabels, preferences, record.config, pc, from)
+			}
+			if owner == label.NoLabel {
+				return
+			}
+		} else {
+			if jr.components != nil && pc != nil && pc.ResolveToJavaExports() {
+				matches := make([]resolve.FindResult, 0, len(filtered))
+				for _, p := range filtered {
+					matches = append(matches, resolve.FindResult{Label: p.Label()})
+				}
+				var projected []resolve.FindResult
+				if friendPackages != nil {
+					projected = jr.projectImportProviders(record.config, pc, matches, from, friendPackages, importedPkg)
+				} else {
+					projected = jr.projectProviders(matches, record.config.RepoName, from)
+				}
+				if len(projected) == 1 && projected[0].Label != from {
+					dependencies.Add(projected[0].Label)
+				}
+			}
+			return
+		}
+		if jr.components != nil && pc != nil && pc.ResolveToJavaExports() {
+			if friendPackages != nil {
+				projected := jr.projectImportProviders(record.config, pc, []resolve.FindResult{{Label: owner}}, from, friendPackages, importedPkg)
+				if len(projected) == 1 {
+					owner = projected[0].Label
+				}
+			} else {
+				owner = jr.projectProviders([]resolve.FindResult{{Label: owner}}, record.config.RepoName, from)[0].Label
+			}
+		}
+		dependencies.Add(owner)
+	}
+	namedPackages := make(map[types.PackageName]bool)
+	for _, class := range input.ImportedClasses.SortedSlice() {
+		namedPackages[class.PackageName()] = true
+		owners := registry.ProvidersForClass(class)
+		fromPackageFallback := false
+		if len(owners) == 0 {
+			// Exact Maven ownership pre-empts an enclosing workspace class.
+			if pc != nil {
+				if exact, ok := jr.lang.mavenResolver.(maven.ExactClassResolver); ok {
+					owner, err := exact.ResolveExactClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+					if err == nil && owner != label.NoLabel {
+						continue
+					}
+				}
+			}
+			outer := types.NewClassName(class.PackageName(), class.BareOuterClassName())
+			owners = registry.ProvidersForClass(outer)
+		}
+		if len(owners) == 0 {
+			// Package neighbours are a fallback only after Maven ownership misses.
+			if pc != nil && jr.lang.mavenResolver != nil {
+				mavenOwner, err := jr.lang.mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+				if err != nil || mavenOwner != label.NoLabel {
+					continue
+				}
+				mavenOwner, err = jr.resolveMavenWholePackageClass(pc, class)
+				if err != nil || mavenOwner != label.NoLabel {
+					continue
+				}
+			}
+			owners = registry.ProvidersForPackage(class.PackageName())
+			fromPackageFallback = true
+		}
+		addOwner(owners, class.PackageName(), !fromPackageFallback)
+	}
+	for _, pkg := range input.ImportedPackageNames.SortedSlice() {
+		if !namedPackages[pkg] {
+			addOwner(registry.ProvidersForPackage(pkg), pkg, false)
+		}
+	}
+	return dependencies.SortedSlice(), overrides
+}
+
+// Gazelle's inverseMapKindResolver passes Imports a shallow copy whose Kind()
+// has been unmapped back to the source kind, while record.file.Rules retains
+// the mapped kind that FixLoads and Bazel evaluate.
+func effectiveRuleKind(record providerRule) string {
+	if record.file != nil && record.rule != nil {
+		for _, r := range record.file.Rules {
+			if r == record.rule {
+				return r.Kind()
+			}
+		}
+		if name := record.rule.Name(); name != "" {
+			for _, r := range record.file.Rules {
+				if r.Name() == name {
+					return r.Kind()
+				}
+			}
+		}
+	}
+	if record.rule != nil {
+		return record.rule.Kind()
+	}
+	return ""
+}
+
+type loadFixerTable struct {
+	knownFiles    map[string]struct{}
+	knownSymbols  map[string]string
+	ruleCount     int
+	kindMapLen    int
+	baseLoadCount int
+	rules         map[*rule.Rule]struct{}
+}
+
+type loadFixerCacheKey struct {
+	file   *rule.File
+	config *config.Config
+}
+
+func (jr *Resolver) loadFixerTableFor(record providerRule) loadFixerTable {
+	var lang *javaLang
+	if jr != nil {
+		lang = jr.lang
+	}
+	baseLoads := registeredManagedLoads(record.config, lang)
+	kindMapLen := 0
+	if record.config != nil {
+		kindMapLen = len(record.config.KindMap)
+	}
+	if jr != nil && record.file != nil {
+		key := loadFixerCacheKey{file: record.file, config: record.config}
+		entry, ok := jr.loadFixerTables[key]
+		if !ok || entry.ruleCount != len(record.file.Rules) || entry.kindMapLen != kindMapLen || entry.baseLoadCount != len(baseLoads) {
+			applied, rules := fileAppliedKindMappings(record.file, record.config)
+			knownFiles, knownSymbols := effectiveLoadFixerTable(baseLoads, applied)
+			entry = loadFixerTable{
+				knownFiles:    knownFiles,
+				knownSymbols:  knownSymbols,
+				ruleCount:     len(record.file.Rules),
+				kindMapLen:    kindMapLen,
+				baseLoadCount: len(baseLoads),
+				rules:         rules,
+			}
+			if jr.loadFixerTables == nil {
+				jr.loadFixerTables = make(map[loadFixerCacheKey]loadFixerTable)
+			}
+			jr.loadFixerTables[key] = entry
+		}
+		if kindMapLen == 0 {
+			return entry
+		}
+		if _, inFile := entry.rules[record.rule]; inFile {
+			facts, _ := record.rule.PrivateAttr(providerFactsKey).(generatedProviderFacts)
+			if record.facts.kind == "" || record.facts.kind == facts.kind {
+				return entry
+			}
+		}
+	}
+	knownFiles, knownSymbols := effectiveLoadFixerTable(baseLoads, appliedKindMappings(record))
+	return loadFixerTable{knownFiles: knownFiles, knownSymbols: knownSymbols}
+}
+
+// Only recognised producer contracts establish actual compiler labels. A mapped
+// semantic kind may describe an arbitrary macro with different internals.
+//
+// Gazelle runs merger.FixLoads only at emission time, after Imports and Resolve.
+// Evaluate the effective post-FixLoads load so newly generated, transitioned,
+// and map_kind-remapped rules agree between pass 1 and pass 2.
+func (jr *Resolver) nativeCompilerContract(record providerRule, kind string) bool {
+	return nativeCompilerContractWithTable(record, kind, jr.loadFixerTableFor(record))
+}
+
+func nativeCompilerContract(record providerRule, kind string) bool {
+	baseLoads := registeredManagedLoads(record.config, nil)
+	knownFiles, knownSymbols := effectiveLoadFixerTable(baseLoads, appliedKindMappings(record))
+	return nativeCompilerContractWithTable(record, kind, loadFixerTable{
+		knownFiles:   knownFiles,
+		knownSymbols: knownSymbols,
+	})
+}
+
+func nativeCompilerContractWithTable(record providerRule, kind string, table loadFixerTable) bool {
+	ruleKind := effectiveRuleKind(record)
+	_, hasFacts := record.rule.PrivateAttr(providerFactsKey).(generatedProviderFacts)
+	generated := hasFacts && (record.facts.kind == kind || ruleKind == kind)
+	managedLoad, hasManagedLoad := managedLoadForRule(record, kind, ruleKind, table.knownSymbols)
+
+	if record.file != nil {
+		for _, load := range record.file.Loads {
+			for _, symbol := range load.SymbolPairs() {
+				if symbol.To != ruleKind {
+					continue
+				}
+				_, managedFile := table.knownFiles[load.Name()]
+				if generated && symbol.From == symbol.To && hasManagedLoad && managedFile {
+					return isNativeCompilerLoad(managedLoad, symbol.From, kind)
+				}
+				return isNativeCompilerLoad(load.Name(), symbol.From, kind)
+			}
+		}
+	}
+	// Newly generated or transitioned rules receive their load only when FixLoads runs at emission.
+	if generated && hasManagedLoad {
+		return isNativeCompilerLoad(managedLoad, ruleKind, kind)
+	}
+	return false
+}
+
+func isNativeCompilerLoad(loadFile, symbolFrom, kind string) bool {
+	if symbolFrom != kind {
+		return false
+	}
+	switch loadFile {
+	case "@rules_jvm_external//:kt_defs.bzl":
+		return kind == "kt_jvm_export"
+	case "@contrib_rules_jvm//java:defs.bzl", "@rules_jvm_external//:defs.bzl":
+		return kind == "java_export"
+	case "@rules_kotlin//kotlin:jvm.bzl":
+		return kind == "kt_jvm_library"
+	}
+	return false
+}
+
+func lookupMappedKind(kindMap map[string]config.MappedKind, kind string) (config.MappedKind, bool) {
+	if len(kindMap) == 0 {
+		return config.MappedKind{}, false
+	}
+	var last config.MappedKind
+	found := false
+	for i := 0; i <= len(kindMap); i++ {
+		mapped, ok := kindMap[kind]
+		if !ok {
+			return last, found
+		}
+		last = mapped
+		found = true
+		if mapped.KindName == kind {
+			return last, true
+		}
+		kind = mapped.KindName
+	}
+	return config.MappedKind{}, false
+}
+
+// fileAppliedKindMappings collects the KindMap replacements that Gazelle's update
+// phase applies to rules in file, in rule order, along with the set of rule pointers
+// covered by the file.
+func fileAppliedKindMappings(file *rule.File, cfg *config.Config) ([]config.MappedKind, map[*rule.Rule]struct{}) {
+	if file == nil || cfg == nil || len(cfg.KindMap) == 0 {
+		return nil, nil
+	}
+	var applied []config.MappedKind
+	add := func(kind string) {
+		if kind == "" {
+			return
+		}
+		if mapped, ok := lookupMappedKind(cfg.KindMap, kind); ok {
+			applied = append(applied, mapped)
+		}
+	}
+	rules := make(map[*rule.Rule]struct{}, len(file.Rules))
+	for _, r := range file.Rules {
+		rules[r] = struct{}{}
+		if facts, ok := r.PrivateAttr(providerFactsKey).(generatedProviderFacts); ok && facts.kind != "" {
+			add(facts.kind)
+		}
+		add(r.Kind())
+		if args := r.Args(); len(args) > 0 {
+			if ident, ok := args[0].(*build.Ident); ok {
+				add(ident.Name)
+			}
+		}
+	}
+	return applied, rules
+}
+
+// appliedKindMappings collects the KindMap replacements that Gazelle's update
+// phase applies to rules in record's BUILD file, in rule order.
+func appliedKindMappings(record providerRule) []config.MappedKind {
+	if record.config == nil || len(record.config.KindMap) == 0 {
+		return nil
+	}
+	var applied []config.MappedKind
+	add := func(kind string) {
+		if kind == "" {
+			return
+		}
+		if mapped, ok := lookupMappedKind(record.config.KindMap, kind); ok {
+			applied = append(applied, mapped)
+		}
+	}
+	seenRule := false
+	if record.file != nil {
+		for _, r := range record.file.Rules {
+			matchesRecord := r == record.rule || (record.rule != nil && record.rule.Name() != "" && r.Name() == record.rule.Name())
+			if matchesRecord {
+				seenRule = true
+			}
+			if facts, ok := r.PrivateAttr(providerFactsKey).(generatedProviderFacts); ok && facts.kind != "" {
+				add(facts.kind)
+			} else if matchesRecord && record.facts.kind != "" {
+				add(record.facts.kind)
+			}
+			add(r.Kind())
+			if matchesRecord && record.rule != nil && record.rule.Kind() != r.Kind() {
+				add(record.rule.Kind())
+			}
+			if args := r.Args(); len(args) > 0 {
+				if ident, ok := args[0].(*build.Ident); ok {
+					add(ident.Name)
+				}
+			}
+		}
+	}
+	if !seenRule && record.rule != nil {
+		if facts, ok := record.rule.PrivateAttr(providerFactsKey).(generatedProviderFacts); ok && facts.kind != "" {
+			add(facts.kind)
+		}
+		add(record.rule.Kind())
+	}
+	return applied
+}
+
+// effectiveLoadFixerTable models Gazelle's applyKindMappings + merger.NewLoadFixer
+// precedence: base loads come from the active languages in registration order,
+// each applied KindMap entry merges into an existing LoadInfo at its original
+// index or appends a new entry at the end, and later entries win when
+// populating knownSymbols.
+func effectiveLoadFixerTable(baseLoads []rule.LoadInfo, applied []config.MappedKind) (map[string]struct{}, map[string]string) {
+	knownLoads := make([]rule.LoadInfo, 0, len(baseLoads)+len(applied))
+	for _, li := range baseLoads {
+		knownLoads = append(knownLoads, rule.LoadInfo{
+			Name:    li.Name,
+			Symbols: append([]string(nil), li.Symbols...),
+		})
+	}
+	for _, mapped := range applied {
+		if mapped.KindName == "" {
+			continue
+		}
+		merged := false
+		for i := range knownLoads {
+			if knownLoads[i].Name == mapped.KindLoad {
+				knownLoads[i].Symbols = append(knownLoads[i].Symbols, mapped.KindName)
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			knownLoads = append(knownLoads, rule.LoadInfo{
+				Name:    mapped.KindLoad,
+				Symbols: []string{mapped.KindName},
+			})
+		}
+	}
+	knownFiles := make(map[string]struct{}, len(knownLoads))
+	knownSymbols := make(map[string]string)
+	for _, li := range knownLoads {
+		if li.Name != "" {
+			knownFiles[li.Name] = struct{}{}
+		}
+		for _, sym := range li.Symbols {
+			knownSymbols[sym] = li.Name
+		}
+	}
+	return knownFiles, knownSymbols
+}
+
+func managedLoadForRule(record providerRule, kind, ruleKind string, knownSymbols map[string]string) (string, bool) {
+	// If the rule's generated kind or target kind is mapped in KindMap to a
+	// different kind name, do not fall back to the stock load for kind.
+	if record.config != nil {
+		if record.facts.kind != "" {
+			if mapped, ok := lookupMappedKind(record.config.KindMap, record.facts.kind); ok && mapped.KindName != ruleKind {
+				return "", false
+			}
+		}
+		if mapped, ok := lookupMappedKind(record.config.KindMap, kind); ok && mapped.KindName != ruleKind {
+			return "", false
+		}
+	}
+	managedLoad, ok := knownSymbols[ruleKind]
+	if !ok || managedLoad == "" {
+		return "", false
+	}
+	return managedLoad, true
+}
+
+func ruleLabelAttrs(r *rule.Rule, attr string, from label.Label) []label.Label {
+	var labels []label.Label
+	for _, raw := range r.AttrStrings(attr) {
+		parsed, err := label.Parse(raw)
+		if err == nil {
+			labels = append(labels, parsed.Abs(from.Repo, from.Pkg))
+		}
+	}
+	return labels
+}

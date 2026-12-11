@@ -10,8 +10,10 @@ import (
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
+	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/bazelbuild/bazel-gazelle/resolve"
 )
 
@@ -210,4 +212,44 @@ func plannedDependencies(c *config.Config, plan compilation.CompilationPlan, nam
 		}
 	}
 	return deps
+}
+
+// Export traversal must see the same override precedence as dependency resolution.
+func exportDependencies(c *config.Config, from label.Label, planned []string, input types.ResolveInput) ([]label.Label, types.ResolveInput) {
+	dependencies := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	add := func(dependency label.Label) {
+		dependency = normalizeLabelPreference(dependency, c.RepoName, from)
+		if dependency.Repo == "" && dependency != from {
+			dependencies.Add(dependency)
+		}
+	}
+	for _, dependency := range planned {
+		parsed, _ := label.Parse(dependency)
+		add(parsed)
+	}
+	packages, classes := input.ImportedPackageNames, input.ImportedClasses
+	input.ImportedPackageNames = sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
+	input.ImportedClasses = sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	namedPackages := make(map[types.PackageName]bool)
+	for _, class := range classes.SortedSlice() {
+		namedPackages[class.PackageName()] = true
+		if override, found := findClassRuleWithOverride(c, class); found {
+			add(override)
+		} else if override, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: class.PackageName().Name}, languageName); found {
+			add(override)
+		} else {
+			input.ImportedClasses.Add(class)
+			input.ImportedPackageNames.Add(class.PackageName())
+		}
+	}
+	for _, pkg := range packages.SortedSlice() {
+		if !namedPackages[pkg] {
+			if override, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+				add(override)
+			} else {
+				input.ImportedPackageNames.Add(pkg)
+			}
+		}
+	}
+	return dependencies.SortedSlice(), input
 }

@@ -488,7 +488,7 @@ func TestKotlinSuiteHelperExcludesTestFileDeclarationsAndFacades(t *testing.T) {
 				}
 			}
 			require.NotNil(t, suiteRule)
-			require.Equal(t, []types.ClassName{types.NewClassName(pkg.Name, "Helper")}, l.classExportCache[label.New("", "module", testHelperLibname(suiteRule.Name())).String()].classes)
+			require.Equal(t, []types.ClassName{types.NewClassName(pkg.Name, "Helper")}, suiteRule.PrivateAttr(testSuiteHelperClassesKey))
 		})
 	}
 }

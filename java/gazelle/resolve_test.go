@@ -424,7 +424,6 @@ func InitTestResolversAndExtensions(langs []language.Language) (mapResolver, []i
 		// TODO There has to be a better way to make this generic.
 		if jLang, ok := lang.(*javaLang); ok {
 			jLang.mavenResolver = NewTestMavenResolver()
-			jLang.javaExportIndex.FinalizeIndex()
 		}
 
 		for kind := range lang.Kinds() {
@@ -513,24 +512,18 @@ java_library(
 	httpRule := httpFile.Rules[0]
 	setPackagesPrivateAttr(httpRule)
 	httpLabel := label.New("", pkg, "http_java_library")
-	javaLangInstance.classExportCache[httpLabel.String()] = classExportInfo{
-		classes: []types.ClassName{
-			types.NewClassName(javaPackage, "Http"),
-			types.NewClassName(javaPackage, "Request"),
-		},
-		testonly: false,
-	}
+	httpRule.SetPrivateAttr(classesKey, []types.ClassName{
+		types.NewClassName(javaPackage, "Http"),
+		types.NewClassName(javaPackage, "Request"),
+	})
 	ix.AddRule(c, httpRule, httpFile)
 
 	sawmillRule := sawmillFile.Rules[0]
 	setPackagesPrivateAttr(sawmillRule)
 	sawmillLabel := label.New("", pkg, "sawmill_raw_http_request_java_library")
-	javaLangInstance.classExportCache[sawmillLabel.String()] = classExportInfo{
-		classes: []types.ClassName{
-			types.NewClassName(javaPackage, "SawmillRawHttpRequest"),
-		},
-		testonly: false,
-	}
+	sawmillRule.SetPrivateAttr(classesKey, []types.ClassName{
+		types.NewClassName(javaPackage, "SawmillRawHttpRequest"),
+	})
 	ix.AddRule(c, sawmillRule, sawmillFile)
 
 	ix.Finish()
@@ -541,32 +534,20 @@ java_library(
 		t.Fatalf("expected 2 providers for the package, got %d", len(matches))
 	}
 
-	resolver := NewResolver(javaLangInstance)
+	resolver := javaLangInstance.Resolver
+	resolver.ensureProviders(c)
+	from := label.New("", "consumer", "consumer")
+	pc := javaconfig.New(".")
 
-	pci := resolver.buildPackageClassIndex(c, javaPackage, ix)
-
-	if _, ok := pci.prod["Http"]; !ok {
-		t.Error("Http class should be indexed")
-	} else if len(pci.prod["Http"]) != 1 {
-		t.Errorf("Http should have exactly 1 provider, got %d", len(pci.prod["Http"]))
-	} else if pci.prod["Http"][0] != httpLabel {
-		t.Errorf("Http should be provided by http_java_library, got %s", pci.prod["Http"][0])
-	}
-
-	if _, ok := pci.prod["Request"]; !ok {
-		t.Error("Request class should be indexed")
-	} else if len(pci.prod["Request"]) != 1 {
-		t.Errorf("Request should have exactly 1 provider, got %d", len(pci.prod["Request"]))
-	} else if pci.prod["Request"][0] != httpLabel {
-		t.Errorf("Request should be provided by http_java_library, got %s", pci.prod["Request"][0])
-	}
-
-	if _, ok := pci.prod["SawmillRawHttpRequest"]; !ok {
-		t.Error("SawmillRawHttpRequest class should be indexed")
-	} else if len(pci.prod["SawmillRawHttpRequest"]) != 1 {
-		t.Errorf("SawmillRawHttpRequest should have exactly 1 provider, got %d", len(pci.prod["SawmillRawHttpRequest"]))
-	} else if pci.prod["SawmillRawHttpRequest"][0] != sawmillLabel {
-		t.Errorf("SawmillRawHttpRequest should be provided by sawmill_raw_http_request_java_library, got %s", pci.prod["SawmillRawHttpRequest"][0])
+	for class, want := range map[string]label.Label{
+		"Http":                  httpLabel,
+		"Request":               httpLabel,
+		"SawmillRawHttpRequest": sawmillLabel,
+	} {
+		got, _ := resolver.resolveProviderClass(c, pc, types.NewClassName(javaPackage, class), ix, from, false, nil)
+		if got != want {
+			t.Errorf("%s should resolve to %s, got %s", class, want, got)
+		}
 	}
 }
 
@@ -636,11 +617,7 @@ java_library(
 
 	fooRule := fooFile.Rules[0]
 	setPackagesPrivateAttr(fooRule)
-	fooLabel := label.New("", "foo", "foo")
-	jLang.classExportCache[fooLabel.String()] = classExportInfo{
-		classes:  []types.ClassName{types.NewClassName(javaPackage, "HandWritten")},
-		testonly: false,
-	}
+	fooRule.SetPrivateAttr(classesKey, []types.ClassName{types.NewClassName(javaPackage, "HandWritten")})
 	ix.AddRule(c, fooRule, fooFile)
 	ix.Finish()
 

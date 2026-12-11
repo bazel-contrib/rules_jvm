@@ -1,0 +1,24 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "component",
+    srcs = ["component.go"],
+    importpath = "github.com/bazel-contrib/rules_jvm/java/gazelle/private/component",
+    visibility = ["//java/gazelle:__subpackages__"],
+    deps = [
+        "//java/gazelle/private/provider",
+        "@gazelle//label",
+    ],
+)
+
+go_test(
+    name = "component_test",
+    size = "small",
+    srcs = ["component_test.go"],
+    embed = [":component"],
+    deps = [
+        "//java/gazelle/private/provider",
+        "//java/gazelle/private/types",
+        "@gazelle//label",
+    ],
+)
