@@ -1,8 +1,6 @@
 module github.com/bazel-contrib/rules_jvm
 
-go 1.22.9
-
-toolchain go1.22.12
+go 1.23.0
 
 require (
 	github.com/aristanetworks/goarista v0.0.0-20220328143245-64c8d3945829
@@ -17,9 +15,11 @@ require (
 	github.com/sergi/go-diff v1.2.0
 	github.com/stretchr/testify v1.7.0
 	go.starlark.net v0.0.0-20250205221240-492d3672b3f4
+	golang.org/x/sys v0.30.0
 	golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d
 	golang.org/x/tools/go/vcs v0.1.0-deprecated
 	google.golang.org/grpc v1.70.0
+	google.golang.org/protobuf v1.36.5
 )
 
 require (
@@ -30,9 +30,7 @@ require (
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	golang.org/x/mod v0.23.0 // indirect
 	golang.org/x/net v0.34.0 // indirect
-	golang.org/x/sys v0.30.0 // indirect
 	golang.org/x/text v0.22.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20250204164813-702378808489 // indirect
-	google.golang.org/protobuf v1.36.5 // indirect
 	gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c // indirect
 )

@@ -7,8 +7,34 @@ import (
 	"testing"
 
 	ss "github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
+	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/google/uuid"
 )
+
+func TestLabelOrderingMatchesRenderedLabels(t *testing.T) {
+	// Exercise abbreviated repository/package labels against names that sort
+	// on either side of '.', '/', and ':', not just alphabetic target names.
+	names := []string{"", ".", "!", "/", ":", "a", "b", "repo", "@repo", "α"}
+	for _, repo := range []string{"", "repo", "@", ".", "@repo"} {
+		for _, pkg := range []string{"", ".", "a", "a/b", "../a", "a/"} {
+			for _, leftName := range names {
+				for _, rightName := range names {
+					for flags := 0; flags < 16; flags++ {
+						left := label.Label{Repo: repo, Pkg: pkg, Name: leftName, Relative: flags&1 != 0, Canonical: flags&2 != 0}
+						right := label.Label{Repo: repo, Pkg: pkg, Name: rightName, Relative: flags&4 != 0, Canonical: flags&8 != 0}
+						want := left.String() < right.String()
+						if left.Relative != right.Relative {
+							want = left.Relative
+						}
+						if got := ss.LabelLess(left, right); got != want {
+							t.Fatalf("LabelLess(%#v, %#v) = %v, want %v (%q < %q)", left, right, got, want, left.String(), right.String())
+						}
+					}
+				}
+			}
+		}
+	}
+}
 
 func TestContains(t *testing.T) {
 	inSet := "cheese"

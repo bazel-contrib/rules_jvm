@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/bazel"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven/multiset"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_multiset"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/rs/zerolog"
@@ -40,7 +40,7 @@ type Resolver interface {
 // resolver finds Maven provided packages by reading the maven_install.json
 // file from rules_jvm_external.
 type resolver struct {
-	data       *multiset.StringMultiSet
+	data       *sorted_multiset.SortedMultiSet[string, string]
 	classIndex map[string]string
 	logger     zerolog.Logger
 }
@@ -84,7 +84,7 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 	}
 
 	r := resolver{
-		data:       multiset.NewStringMultiSet(),
+		data:       sorted_multiset.NewSortedMultiSet[string, string](),
 		classIndex: make(map[string]string),
 		logger:     cfg.logger.With().Str("_c", "maven-resolver").Logger(),
 	}
@@ -212,13 +212,13 @@ func (r *resolver) seedIndexKey(index *IndexFile, key, artifactString string) {
 }
 
 func (r *resolver) Resolve(pkg types.PackageName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error) {
-	v, found := r.data.Get(pkg.Name)
-	if !found {
+	v := r.data.Values(pkg.Name)
+	if v == nil || v.Len() == 0 {
 		return label.NoLabel, &NoExternalImportsError{PackageName: pkg.Name}
 	}
 
 	var filtered []string
-	for k := range v {
+	for _, k := range v.SortedSlice() {
 		if _, excluded := excludedArtifacts[LabelFromArtifact(mavenRepositoryName, k).String()]; excluded {
 			continue
 		}

@@ -1240,7 +1240,7 @@ var junit5RuntimeDeps = []string{
 	"org.junit.platform:junit-platform-reporting",
 }
 
-func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []string, packageNames *sorted_set.SortedSet[types.PackageName], mavenRepositoryName string, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], customTestSuffixes *[]string, hasHelpers bool, resourcesDirectRefs []string, resourcesRuntimeDep string, res *language.GenerateResult) {
+func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []string, packageNames *sorted_set.SortedSet[types.PackageName], mavenRepositoryName string, imports *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], annotationProcessorClasses *sorted_set.SortedSet[types.ClassName], customTestSuffixes []string, hasHelpers bool, resourcesDirectRefs []string, resourcesRuntimeDep string, res *language.GenerateResult) {
 	const ruleKind = "java_test_suite"
 	r := rule.NewRule(ruleKind, name)
 	r.SetAttr("srcs", srcs)
@@ -1273,7 +1273,7 @@ func (l javaLang) generateJavaTestSuite(file *rule.File, name string, srcs []str
 	}
 
 	if customTestSuffixes != nil {
-		r.SetAttr("test_suffixes", *customTestSuffixes)
+		r.SetAttr("test_suffixes", customTestSuffixes)
 	}
 
 	res.Gen = append(res.Gen, r)
