@@ -15,6 +15,25 @@ final class TypeNameResolver {
   private TypeNameResolver() {}
 
   /**
+   * Resolves an annotation name like {@link #resolve}, except that an imported outer type keeps its
+   * trailing components, since {@code @Outer.Ann} names the nested annotation, not {@code Outer}.
+   */
+  @SafeVarargs
+  static Optional<String> resolveAnnotation(
+      String name,
+      Map<String, String> imports,
+      @Nullable String currentPackage,
+      Set<String>... excludedSets) {
+    int firstDot = name.indexOf('.');
+    String outer = firstDot == -1 ? name : name.substring(0, firstDot);
+    String imported = imports.get(outer);
+    if (imported != null) {
+      return Optional.of(imported + name.substring(outer.length()));
+    }
+    return resolve(name, imports, currentPackage, excludedSets);
+  }
+
+  /**
    * @param typeName a name such as {@code Foo}, {@code Outer.Inner}, or {@code com.example.Foo}
    * @param imports map from simple name (or alias) to fully-qualified name
    * @param currentPackage the file's own package; null or empty disables the same-package fallback
@@ -39,14 +58,13 @@ final class TypeNameResolver {
     if (imports.containsKey(firstSegment)) {
       return Optional.of(imports.get(firstSegment));
     }
-    if (firstDot != -1) {
-      // Already FQN-shaped; trust it.
-      return Optional.of(typeName);
-    }
     for (Set<String> excluded : excludedSets) {
-      if (excluded.contains(typeName)) {
+      if (excluded.contains(firstSegment)) {
         return Optional.empty();
       }
+    }
+    if (firstDot != -1 && !ClassNames.isLikelyClassNameInImportPath(firstSegment, true)) {
+      return Optional.of(typeName);
     }
     if (currentPackage == null || currentPackage.isEmpty()) {
       return Optional.empty();

@@ -14,6 +14,7 @@ type Package struct {
 	InternalClasses                        *sorted_set.SortedSet[types.ClassName]
 	DeclaredClasses                        *sorted_set.SortedSet[types.ClassName]
 	ImportedPackagesWithoutSpecificClasses *sorted_set.SortedSet[types.PackageName]
+	WildcardImports                        *sorted_set.SortedSet[string]
 	Mains                                  *sorted_set.SortedSet[types.ClassName]
 
 	// Especially useful for module mode

@@ -1,23 +1,29 @@
 package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 
 import static com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators.ClassNames.isLikelyClassName;
+import static com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators.ClassNames.isLikelyClassNameInImportPath;
 
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
+import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiManager;
-import com.intellij.psi.tree.IElementType;
+import com.intellij.psi.util.PsiTreeUtil;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.Stack;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
 import org.jetbrains.kotlin.config.CommonConfigurationKeys;
@@ -28,11 +34,13 @@ import org.jetbrains.kotlin.name.FqNamesUtilKt;
 import org.jetbrains.kotlin.name.Name;
 import org.jetbrains.kotlin.name.NameUtils;
 import org.jetbrains.kotlin.psi.KtAnnotated;
-import org.jetbrains.kotlin.psi.KtBinaryExpression;
+import org.jetbrains.kotlin.psi.KtAnnotationEntry;
+import org.jetbrains.kotlin.psi.KtBlockExpression;
 import org.jetbrains.kotlin.psi.KtCallExpression;
 import org.jetbrains.kotlin.psi.KtClass;
 import org.jetbrains.kotlin.psi.KtClassBody;
-import org.jetbrains.kotlin.psi.KtDestructuringDeclaration;
+import org.jetbrains.kotlin.psi.KtClassOrObject;
+import org.jetbrains.kotlin.psi.KtDeclaration;
 import org.jetbrains.kotlin.psi.KtDestructuringDeclarationEntry;
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression;
 import org.jetbrains.kotlin.psi.KtElement;
@@ -46,36 +54,47 @@ import org.jetbrains.kotlin.psi.KtNullableType;
 import org.jetbrains.kotlin.psi.KtObjectDeclaration;
 import org.jetbrains.kotlin.psi.KtPackageDirective;
 import org.jetbrains.kotlin.psi.KtParameter;
+import org.jetbrains.kotlin.psi.KtPrimaryConstructor;
 import org.jetbrains.kotlin.psi.KtProperty;
+import org.jetbrains.kotlin.psi.KtPropertyAccessor;
 import org.jetbrains.kotlin.psi.KtQualifiedExpression;
 import org.jetbrains.kotlin.psi.KtReferenceExpression;
-import org.jetbrains.kotlin.psi.KtSafeQualifiedExpression;
+import org.jetbrains.kotlin.psi.KtSecondaryConstructor;
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression;
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid;
+import org.jetbrains.kotlin.psi.KtTypeAlias;
 import org.jetbrains.kotlin.psi.KtTypeElement;
+import org.jetbrains.kotlin.psi.KtTypeParameterListOwner;
 import org.jetbrains.kotlin.psi.KtTypeReference;
-import org.jetbrains.kotlin.psi.KtUnaryExpression;
 import org.jetbrains.kotlin.psi.KtUserType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public class KtParser {
+public class KtParser implements AutoCloseable {
   private static final Logger logger = LoggerFactory.getLogger(GrpcServer.class);
 
   // Matches a dotted identifier chain -- letters/digits/underscores only. Rejects any receiver
   // text with parentheses (a call chain) so we don't record `foo(x).bar(y).Baz` as an FQN.
   private static final Pattern QUALIFIED_NAME =
       Pattern.compile("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+");
+  private static final Pattern FILE_JVM_NAME =
+      Pattern.compile("JvmName\\(\\s*\"([A-Za-z_$][A-Za-z0-9_$]*)\"\\s*\\)");
 
+  private final Disposable disposable = Disposer.newDisposable();
   private final CompilerConfiguration compilerConf = createCompilerConfiguration();
   private final KotlinCoreEnvironment env =
       KotlinCoreEnvironment.createForProduction(
-          Disposer.newDisposable(), compilerConf, EnvironmentConfigFiles.JVM_CONFIG_FILES);
+          disposable, compilerConf, EnvironmentConfigFiles.JVM_CONFIG_FILES);
   private final VirtualFileManager vfm = VirtualFileManager.getInstance();
   private final PsiManager psiManager = PsiManager.getInstance(env.getProject());
+  private boolean closed;
 
   public ParsedPackageData parseClasses(List<Path> files) {
-    KtFileVisitor visitor = new KtFileVisitor();
+    if (closed) {
+      throw new IllegalStateException("Kotlin parser is closed");
+    }
+    ParsedPackageData data = new ParsedPackageData();
+    Set<String> publicTypes = new TreeSet<>();
     List<VirtualFile> virtualFiles =
         files.stream().map(f -> vfm.findFileByNioPath(f)).collect(Collectors.toUnmodifiableList());
 
@@ -97,18 +116,59 @@ public class KtParser {
       logger.debug("import directives: {}", ktFile.getImportDirectives());
       logger.debug("import list: {}", ktFile.getImportList());
 
+      KtFileVisitor visitor = new KtFileVisitor();
       ktFile.accept(visitor);
+      data.merge(visitor.packageData);
+      publicTypes.addAll(visitor.publicTypes);
     }
 
-    return visitor.packageData;
+    data.usedTypes.removeAll(data.packages);
+    data.exportedTypes.removeAll(data.packages);
+    // Imports identify names, not overloads. Preserve ambiguity for publication-aware grouping.
+    data.ambiguousInternalTypes.addAll(data.internalTypes);
+    data.ambiguousInternalTypes.retainAll(publicTypes);
+    return data;
+  }
+
+  @Override
+  public void close() {
+    if (!closed) {
+      closed = true;
+      Disposer.dispose(disposable);
+    }
   }
 
   private static CompilerConfiguration createCompilerConfiguration() {
     CompilerConfiguration conf = new CompilerConfiguration();
     conf.put(CommonConfigurationKeys.MODULE_NAME, "bazel-module");
+    // Kotlin 2.4's KotlinCoreEnvironment requires an ExtensionStorage to be registered on
+    // CompilerConfiguration. Configure it reflectively when present so this parser builds and
+    // runs against both Kotlin 2.2/2.3 and Kotlin 2.4+.
+    configureKotlin24ExtensionStorageIfPresent(conf);
 
     return conf;
   }
+
+  private static void configureKotlin24ExtensionStorageIfPresent(CompilerConfiguration conf) {
+    try {
+      Class<?> keysClass = Class.forName("org.jetbrains.kotlin.cli.FrontendConfigurationKeysKt");
+      Class<?> storageClass =
+          Class.forName(
+              "org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar$ExtensionStorage");
+      Method setter =
+          keysClass.getMethod("setExtensionsStorage", CompilerConfiguration.class, storageClass);
+      Object storage = storageClass.getDeclaredConstructor().newInstance();
+      setter.invoke(null, conf, storage);
+    } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+      // Kotlin < 2.4 does not have FrontendConfigurationKeysKt.setExtensionsStorage.
+    } catch (ReflectiveOperationException e) {
+      throw new IllegalStateException(
+          "Failed to configure Kotlin compiler plugin extension storage", e);
+    }
+  }
+
+  // Matches the key ClasspathParser uses for constructors.
+  private static final String CONSTRUCTOR_NAME = "<init>";
 
   // Auto-imported names from kotlin.*, kotlin.collections.*, kotlin.io.* etc. These should
   // not trigger the same-package fallback in the resolver. Only the bare simple names that
@@ -160,6 +220,18 @@ public class KtParser {
           "Lazy",
           "Pair",
           "Triple",
+          // Kotlin/JVM default imports
+          "JvmStatic",
+          "Class",
+          "Math",
+          "System",
+          "Thread",
+          "Throws",
+          "Suppress",
+          "Void",
+          // kotlin.annotation
+          "Retention",
+          "Target",
           // kotlin.collections
           "Collection",
           "MutableCollection",
@@ -175,12 +247,172 @@ public class KtParser {
           "MutableMap",
           "Set",
           "MutableSet",
-          "Sequence");
+          "Sequence",
+          // Remaining public classes, type aliases and built-ins in the default-import packages
+          "AbstractCollection",
+          "AbstractIterator",
+          "AbstractList",
+          "AbstractMap",
+          "AbstractMutableCollection",
+          "AbstractMutableList",
+          "AbstractMutableMap",
+          "AbstractMutableSet",
+          "AbstractSet",
+          "AccessDeniedException",
+          "Annotation",
+          "AnnotationRetention",
+          "AnnotationTarget",
+          "ArrayDeque",
+          "ArrayList",
+          "BooleanIterator",
+          "BuilderInference",
+          "ByteIterator",
+          "CharCategory",
+          "CharDirectionality",
+          "CharIterator",
+          "CharProgression",
+          "CharRange",
+          "CharacterCodingException",
+          "Charsets",
+          "ClosedFloatingPointRange",
+          "ClosedRange",
+          "Comparator",
+          "ConcurrentModificationException",
+          "ConsistentCopyVisibility",
+          "ContextFunctionTypeParams",
+          "DeepRecursiveFunction",
+          "DeepRecursiveScope",
+          "DeprecatedSinceKotlin",
+          "DeprecationLevel",
+          "DoubleIterator",
+          "DslMarker",
+          "ExperimentalContextParameters",
+          "ExperimentalMultiplatform",
+          "ExperimentalStdlibApi",
+          "ExperimentalSubclassOptIn",
+          "ExperimentalUnsignedTypes",
+          "ExposedCopyVisibility",
+          "ExtensionFunctionType",
+          "FileAlreadyExistsException",
+          "FileSystemException",
+          "FileTreeWalk",
+          "FileWalkDirection",
+          "FloatIterator",
+          "Function",
+          "Function0",
+          "Function1",
+          "Function2",
+          "Function3",
+          "Function4",
+          "Function5",
+          "Function6",
+          "Function7",
+          "Function8",
+          "Function9",
+          "Function10",
+          "Function11",
+          "Function12",
+          "Function13",
+          "Function14",
+          "Function15",
+          "Function16",
+          "Function17",
+          "Function18",
+          "Function19",
+          "Function20",
+          "Function21",
+          "Function22",
+          "Grouping",
+          "HashMap",
+          "HashSet",
+          "HexFormat",
+          "IgnorableReturnValue",
+          "ImplicitlyActualizedByJvmDeclaration",
+          "IndexedValue",
+          "IntIterator",
+          "IntProgression",
+          "IntRange",
+          "JvmDefault",
+          "JvmDefaultWithCompatibility",
+          "JvmDefaultWithoutCompatibility",
+          "JvmExposeBoxed",
+          "JvmField",
+          "JvmInline",
+          "JvmMultifileClass",
+          "JvmName",
+          "JvmOverloads",
+          "JvmRecord",
+          "JvmRepeatable",
+          "JvmSerializableLambda",
+          "JvmSuppressWildcards",
+          "JvmSynthetic",
+          "JvmWildcard",
+          "KotlinNullPointerException",
+          "KotlinReflectionNotSupportedError",
+          "KotlinVersion",
+          "LazyThreadSafetyMode",
+          "LinkedHashMap",
+          "LinkedHashSet",
+          "LongIterator",
+          "LongProgression",
+          "LongRange",
+          "MatchGroup",
+          "MatchGroupCollection",
+          "MatchNamedGroupCollection",
+          "MatchResult",
+          "Metadata",
+          "MustBeDocumented",
+          "MustUseReturnValues",
+          "NoSuchElementException",
+          "NoSuchFileException",
+          "NoWhenBranchMatchedException",
+          "NotImplementedError",
+          "OnErrorAction",
+          "OpenEndRange",
+          "OptIn",
+          "OptionalExpectation",
+          "OverloadResolutionByLambdaReturnType",
+          "ParameterName",
+          "PublishedApi",
+          "PurelyImplements",
+          "RandomAccess",
+          "Regex",
+          "RegexOption",
+          "Repeatable",
+          "ReplaceWith",
+          "RequiresOptIn",
+          "Result",
+          "SequenceScope",
+          "ShortIterator",
+          "SinceKotlin",
+          "Strictfp",
+          "SubclassOptInRequired",
+          "Synchronized",
+          "Transient",
+          "TypeCastException",
+          "Typography",
+          "UByte",
+          "UByteArray",
+          "UInt",
+          "UIntArray",
+          "UIntProgression",
+          "UIntRange",
+          "ULong",
+          "ULongArray",
+          "ULongProgression",
+          "ULongRange",
+          "UShort",
+          "UShortArray",
+          "UninitializedPropertyAccessException",
+          "UnsafeVariance",
+          "Volatile");
 
   public static class KtFileVisitor extends KtTreeVisitorVoid {
     final ParsedPackageData packageData = new ParsedPackageData();
+    private final Set<String> publicTypes = new TreeSet<>();
 
     private Stack<Visibility> visibilityStack = new Stack<>();
+    private Stack<Set<String>> lexicalTypeNames = new Stack<>();
     private HashMap<String, String> fqImportByNameOrAlias = new HashMap<>();
 
     // Track inline functions and their dependencies
@@ -196,12 +428,6 @@ public class KtParser {
     private boolean currentlyInPropertyDelegate = false;
     private Set<String> currentPropertyDelegateDeps = null;
 
-    // Track destructuring declarations and their dependencies
-    private Set<String> detectedDestructuringDeclarations = new TreeSet<>();
-
-    // Track componentN() functions and their dependencies for destructuring analysis
-    private Map<String, Set<String>> componentFunctionDeps = new HashMap<>();
-
     // Track when we're inside a componentN() function to detect its dependencies
     private String currentComponentFunction = null;
     private Set<String> currentComponentFunctionDeps = null;
@@ -214,48 +440,61 @@ public class KtParser {
 
     @Override
     public void visitKtFile(KtFile file) {
+      pushLexicalTypeNames(file.getDeclarations());
       if (file.hasTopLevelCallables()) {
-        FqName filePackage = file.getPackageFqName();
-        String outerClassName = NameUtils.getScriptNameForFile(file.getName()) + "Kt";
-        FqName outerClassFqName = filePackage.child(Name.identifier(outerClassName));
+        FqName outerClassFqName = javaClassNameForKtFile(file);
         packageData.perClassData.put(outerClassFqName.toString(), new PerClassData());
       }
       super.visitKtFile(file);
+      popLexicalTypeNames();
+    }
 
-      // Log AST-based usage statistics
-      logger.debug(
-          "AST: Destructuring declarations detected: " + detectedDestructuringDeclarations.size());
+    @Override
+    public void visitBlockExpression(KtBlockExpression expression) {
+      int localScopes = 0;
+      for (KtExpression statement : expression.getStatements()) {
+        // Unlike file and class members, local types enter scope in declaration order.
+        if (statement instanceof KtClass || statement instanceof KtObjectDeclaration) {
+          pushLexicalTypeNames(List.of((KtDeclaration) statement));
+          localScopes++;
+        }
+        statement.accept(this);
+      }
+      for (int i = 0; i < localScopes; i++) {
+        popLexicalTypeNames();
+      }
     }
 
     @Override
     public void visitImportDirective(KtImportDirective importDirective) {
       FqName importName = importDirective.getImportedFqName();
+      if (importDirective.isAllUnder()) {
+        packageData.wildcardImports.add(importName.asString() + ".*");
+      }
       boolean foundClass = false;
       int segmentCount = 0;
       List<Name> pathSegments = importName.pathSegments();
       for (Name importPart : pathSegments) {
         segmentCount++;
-        // If there is a PascalCase component, assume it's a class.
-        if (isLikelyClassName(importPart.asString())) {
+        // If there is a class-like component, treat that prefix as the outer type.
+        if (isLikelyClassNameInImportPath(
+            importPart.asString(), segmentCount < pathSegments.size())) {
           foundClass = true;
           break;
         }
       }
       if (foundClass) {
-        FqName className = importName;
-        // Walk up to the outermost class-like segment. A deeply nested member import
-        // (e.g. clientsync/ktranslate StringResources.foo.bar.baz) names a member nested
-        // under a class, so the resolvable type is the longest prefix ending in a class
-        // segment -- not just the immediate parent, which would leave a phantom package.
-        while (!className.isRoot() && !isLikelyClassName(className.shortName().asString())) {
-          className = className.parent();
-        }
+        FqName className =
+            new FqName(
+                pathSegments.subList(0, segmentCount).stream()
+                    .map(Name::asString)
+                    .collect(Collectors.joining(".")));
         String localName = importDirective.getAliasName();
         if (localName == null) {
-          localName = className.shortName().toString();
+          localName = importName.shortName().toString();
         }
         packageData.usedTypes.add(className.toString());
-        fqImportByNameOrAlias.put(localName, className.toString());
+        fqImportByNameOrAlias.put(localName, importName.toString());
       } else {
         if (importDirective.isAllUnder()) {
           // If it's a wildcard import with no obvious class name, assume it's a package.
@@ -264,7 +503,8 @@ public class KtParser {
           // If it's not a wildcard import and lacks an obvious class name, assume it's a function
           // in a package.
           packageData.usedPackagesWithoutSpecificTypes.add(importName.parent().asString());
-          // Also record the full import (e.g. misk.logging.getLogger) as a used type. For a split
+          // Also record the full import (e.g. com.example.logging.getLogger) as a used type. For a
+          // split
           // package, class-level resolution can then map the symbol to a single artifact via the
           // class index, which lists top-level functions under their package. The parent package
           // above remains the fallback for wholly-owned packages.
@@ -277,37 +517,93 @@ public class KtParser {
     @Override
     public void visitClass(KtClass clazz) {
       pushState(clazz);
+      pushLexicalTypeNames(clazz.getDeclarations());
       if (clazz.isLocal() || !isVisible()) {
         super.visitClass(clazz);
+        popLexicalTypeNames();
         popState(clazz);
         return;
       }
-      packageData.perClassData.put(clazz.getFqName().toString(), new PerClassData());
-      recordInternalType(clazz, clazz.getFqName());
+      recordClassAnnotations(clazz);
+      recordTopLevelVisibility(clazz, clazz.getFqName());
       recordDeclaredType(clazz, clazz.getFqName());
+      addExportedSuperTypes(clazz);
       super.visitClass(clazz);
+      popLexicalTypeNames();
       popState(clazz);
+    }
+
+    @Override
+    public void visitTypeAlias(KtTypeAlias alias) {
+      pushState(alias);
+      if (isVisible()) {
+        recordDeclaredType(alias, alias.getFqName());
+        recordTopLevelVisibility(alias, alias.getFqName());
+      }
+      super.visitTypeAlias(alias);
+      popState(alias);
     }
 
     @Override
     public void visitObjectDeclaration(KtObjectDeclaration object) {
       pushState(object);
+      pushLexicalTypeNames(object.getDeclarations());
       if (object.isLocal() || !isVisible()) {
         super.visitObjectDeclaration(object);
+        popLexicalTypeNames();
         popState(object);
         return;
       }
 
-      packageData.perClassData.put(object.getFqName().toString(), new PerClassData());
-      recordInternalType(object, object.getFqName());
+      recordClassAnnotations(object);
+      recordTopLevelVisibility(object, object.getFqName());
       recordDeclaredType(object, object.getFqName());
+      addExportedSuperTypes(object);
 
       super.visitObjectDeclaration(object);
+      popLexicalTypeNames();
       popState(object);
     }
 
     @Override
+    public void visitPrimaryConstructor(KtPrimaryConstructor constructor) {
+      recordMethodAnnotations(constructor, CONSTRUCTOR_NAME);
+      recordInternalDeclaration(constructor);
+      super.visitPrimaryConstructor(constructor);
+    }
+
+    @Override
+    public void visitSecondaryConstructor(KtSecondaryConstructor constructor) {
+      recordMethodAnnotations(constructor, CONSTRUCTOR_NAME);
+      recordInternalDeclaration(constructor);
+      super.visitSecondaryConstructor(constructor);
+    }
+
+    @Override
+    public void visitPropertyAccessor(KtPropertyAccessor accessor) {
+      recordInternalDeclaration(accessor);
+      super.visitPropertyAccessor(accessor);
+    }
+
+    @Override
+    public void visitParameter(KtParameter parameter) {
+      if (parameter.hasValOrVar()) {
+        recordFieldAnnotations(parameter, parameter.getName());
+      }
+      pushState(parameter);
+      if (parameter.hasValOrVar() && isVisible()) {
+        KtTypeReference typeReference = parameter.getTypeReference();
+        if (typeReference != null) {
+          addExportedTypeIfNeeded(typeReference);
+        }
+      }
+      super.visitParameter(parameter);
+      popState(parameter);
+    }
+
+    @Override
     public void visitProperty(KtProperty property) {
+      recordFieldAnnotations(property, property.getName());
       pushState(property);
       if (property.isLocal() || isObjectLiteralMember(property) || !isVisible()) {
         super.visitProperty(property);
@@ -315,7 +611,7 @@ public class KtParser {
         return;
       }
 
-      recordInternalType(property, packageQualifiedName(property));
+      recordTopLevelVisibility(property, packageQualifiedName(property));
 
       KtTypeReference typeReference = property.getTypeReference();
       if (typeReference != null) {
@@ -364,6 +660,7 @@ public class KtParser {
 
     @Override
     public void visitNamedFunction(KtNamedFunction function) {
+      recordMethodAnnotations(function, function.getName());
       pushState(function);
       if (function.isLocal() || isObjectLiteralMember(function) || !isVisible()) {
         super.visitNamedFunction(function);
@@ -371,7 +668,7 @@ public class KtParser {
         return;
       }
 
-      recordInternalType(function, packageQualifiedName(function));
+      recordTopLevelVisibility(function, packageQualifiedName(function));
       recordDeclaredType(function, packageQualifiedName(function, function.getName()));
 
       // Check if this is a componentN() function for destructuring
@@ -437,7 +734,13 @@ public class KtParser {
           FqName relativeFqName =
               packageRelativeName(object.getFqName(), object.getContainingKtFile());
           if (isJvmStatic(function)) {
-            packageData.mainClasses.add(relativeFqName.parent().toString());
+            // A companion's static main is emitted on its containing class. A named object's
+            // static main is emitted on the object itself; taking parent() there produces
+            // FqName.ROOT and Gazelle generates a binary named "<root>".
+            packageData.mainClasses.add(
+                object.isCompanion()
+                    ? relativeFqName.parent().toString()
+                    : relativeFqName.asString());
           } else {
             packageData.mainClasses.add(relativeFqName.asString());
           }
@@ -482,11 +785,9 @@ public class KtParser {
         currentExtensionFunctionDeps = null;
       }
 
-      // If this was a componentN() function, save its dependencies
+      // If this was a componentN() function, add its dependencies to exported types since
+      // they'll be needed for destructuring
       if (isComponentFunction) {
-        componentFunctionDeps.put(currentComponentFunction, currentComponentFunctionDeps);
-        // Also add these dependencies to the exported types since they'll be needed for
-        // destructuring
         packageData.exportedTypes.addAll(currentComponentFunctionDeps);
         logger.debug(
             "ComponentN function "
@@ -502,7 +803,9 @@ public class KtParser {
 
     @Override
     public void visitQualifiedExpression(KtQualifiedExpression expression) {
-      logger.debug("Qualified expression: " + expression.getText());
+      if (logger.isDebugEnabled()) {
+        logger.debug("Qualified expression: " + expression.getText());
+      }
 
       super.visitQualifiedExpression(expression);
     }
@@ -526,14 +829,12 @@ public class KtParser {
             userType.getQualifier() != null
                 ? reconstructQualifiedName(userType)
                 : userType.getReferencedName();
-        // Gate by isLikelyClassName for bare names so type parameters and other identifiers
-        // don't trigger the same-package fallback. FQN names always have dots and pass through.
+        // Gate bare names so value-like identifiers do not trigger the same-package fallback.
+        // FQN names always have dots and pass through.
         if (name != null && (name.contains(".") || isLikelyClassName(name))) {
           FqName filePackage = reference.getContainingKtFile().getPackageFqName();
           String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
-          TypeNameResolver.resolve(
-                  name, fqImportByNameOrAlias, currentPackage, KOTLIN_WELL_KNOWN_TYPES)
-              .ifPresent(packageData.usedTypes::add);
+          resolveTypeName(name, currentPackage).ifPresent(packageData.usedTypes::add);
         }
       }
 
@@ -542,7 +843,9 @@ public class KtParser {
 
     @Override
     public void visitReferenceExpression(KtReferenceExpression reference) {
-      logger.debug("Reference expression: " + reference.getText());
+      if (logger.isDebugEnabled()) {
+        logger.debug("Reference expression: " + reference.getText());
+      }
 
       super.visitReferenceExpression(reference);
     }
@@ -568,7 +871,7 @@ public class KtParser {
     }
 
     private void trackClassUsage(String referencedName, String context, Set<String> deps) {
-      if (context == null || deps == null) {
+      if (context == null || deps == null || isLexicallyDeclaredType(referencedName)) {
         return;
       }
       if (fqImportByNameOrAlias.containsKey(referencedName)) {
@@ -585,333 +888,74 @@ public class KtParser {
 
     @Override
     public void visitCallExpression(KtCallExpression expression) {
-      logger.debug("AST: Call expression: " + expression.getText());
+      if (logger.isDebugEnabled()) {
+        logger.debug("AST: Call expression: " + expression.getText());
+      }
 
       KtExpression calleeExpression = expression.getCalleeExpression();
       if (calleeExpression != null) {
-        String functionName = calleeExpression.getText();
-        logger.debug("AST: Function call detected: " + functionName);
-
-        // Check if this is a call to a known inline function
-        checkInlineFunctionUsage(functionName);
+        // Same-package bare constructor call: SamePackageHelper(args). A qualified call's
+        // selector (receiver.Name()) is resolved by visitDotQualifiedExpression instead.
+        if (!isQualifiedSelector(expression)) {
+          recordSamePackageClassIfBare(calleeExpression, expression);
+        }
       }
 
       super.visitCallExpression(expression);
     }
 
     @Override
-    public void visitBinaryExpression(KtBinaryExpression expression) {
-      logger.debug("AST: Binary expression: " + expression.getText());
-
-      IElementType operationToken = expression.getOperationToken();
-      if (operationToken != null) {
-        String operator = operationToken.toString();
-        logger.debug("AST: Operator usage detected: " + operator);
-
-        checkExtensionOperatorUsage(operator, expression);
-      }
-
-      super.visitBinaryExpression(expression);
-    }
-
-    @Override
-    public void visitUnaryExpression(KtUnaryExpression expression) {
-      logger.debug("AST: Unary expression: " + expression.getText());
-
-      IElementType operationToken = expression.getOperationToken();
-      if (operationToken != null) {
-        String operator = operationToken.toString();
-        logger.debug("AST: Unary operator usage detected: " + operator);
-
-        checkExtensionOperatorUsage(operator, expression);
-      }
-
-      super.visitUnaryExpression(expression);
-    }
-
-    @Override
     public void visitDotQualifiedExpression(KtDotQualifiedExpression expression) {
-      logger.debug("AST: Dot qualified expression: " + expression.getText());
+      if (logger.isDebugEnabled()) {
+        logger.debug("AST: Dot qualified expression: " + expression.getText());
+      }
 
       KtExpression selectorExpression = expression.getSelectorExpression();
       KtExpression receiverExpression = expression.getReceiverExpression();
       if (selectorExpression instanceof KtCallExpression) {
         KtCallExpression callExpr = (KtCallExpression) selectorExpression;
         if (receiverExpression != null && callExpr.getCalleeExpression() != null) {
-          String receiverType = getSimpleExpressionType(receiverExpression);
           String functionName = callExpr.getCalleeExpression().getText();
-
-          checkExtensionFunctionCall(receiverType, functionName);
-
+          String resolvedReceiver = resolveImportedExpressionReceiver(receiverExpression);
           // FQN constructor / static call: com.example.ClassName(args) or
           // com.example.ClassName.fn() — when the call's name is a class-like
           // identifier and the receiver is a dotted identifier chain (not an arbitrary
           // call chain like `foo(x).bar(y)`), record the full qualified type.
-          if (isLikelyClassName(functionName) && isQualifiedName(receiverExpression.getText())) {
-            packageData.usedTypes.add(receiverExpression.getText() + "." + functionName);
+          if (isLikelyClassName(functionName)
+              && isPackageQualifiedTypeReceiver(receiverExpression, resolvedReceiver)) {
+            packageData.usedTypes.add(resolvedReceiver + "." + functionName);
+          } else if (isLowerCaseIdentifier(functionName)
+              && isPackageQualifiedFunctionReceiver(receiverExpression, resolvedReceiver)) {
+            packageData.usedTypes.add(resolvedReceiver + "." + functionName);
           }
         }
 
         // Same-package bare class method receiver: SamePackageHelper.create() —
         // a single class-like identifier as the receiver, with no import. This
         // matters for split packages where the class lives in a different Bazel target.
-        recordSamePackageReceiverIfBareClass(receiverExpression, expression);
+        recordSamePackageClassIfBare(receiverExpression, expression);
       } else if (selectorExpression instanceof KtSimpleNameExpression) {
         // FQN class reference as the selector of a DQE chain:
         // com.example.ClassName.staticMember or com.example.ClassName.staticMethod()
         // is parsed as outer-DQE(receiver=com.example.ClassName, selector=staticMethod()),
         // and the inner DQE here has receiver=com.example, selector=ClassName.
         String selectorName = ((KtSimpleNameExpression) selectorExpression).getReferencedName();
+        String resolvedReceiver = resolveImportedExpressionReceiver(receiverExpression);
         if (isLikelyClassName(selectorName)
-            && receiverExpression != null
-            && isQualifiedName(receiverExpression.getText())) {
-          packageData.usedTypes.add(receiverExpression.getText() + "." + selectorName);
+            && isPackageQualifiedTypeReceiver(receiverExpression, resolvedReceiver)) {
+          packageData.usedTypes.add(resolvedReceiver + "." + selectorName);
         }
       }
 
       super.visitDotQualifiedExpression(expression);
     }
 
-    @Override
-    public void visitSafeQualifiedExpression(KtSafeQualifiedExpression expression) {
-      logger.debug("AST: Safe qualified expression: " + expression.getText());
-
-      KtExpression selectorExpression = expression.getSelectorExpression();
-      if (selectorExpression instanceof KtCallExpression) {
-        KtCallExpression callExpr = (KtCallExpression) selectorExpression;
-        KtExpression receiverExpression = expression.getReceiverExpression();
-        if (receiverExpression != null && callExpr.getCalleeExpression() != null) {
-          String receiverType = getSimpleExpressionType(receiverExpression);
-          String functionName = callExpr.getCalleeExpression().getText();
-
-          checkExtensionFunctionCall(receiverType, functionName);
-        }
-      }
-
-      super.visitSafeQualifiedExpression(expression);
-    }
-
-    @Override
-    public void visitDestructuringDeclaration(KtDestructuringDeclaration declaration) {
-      logger.debug("AST: Destructuring declaration: " + declaration.getText());
-
-      String destructuringText = declaration.getText();
-      detectedDestructuringDeclarations.add(destructuringText);
-
-      // Get the initializer expression (the right side of the assignment)
-      KtExpression initializer = declaration.getInitializer();
-      if (initializer != null) {
-        String initializerType = getSimpleExpressionType(initializer);
-        logger.debug("AST: Destructuring initializer type: " + initializerType);
-
-        // Get the number of components being destructured
-        List<KtDestructuringDeclarationEntry> entries = declaration.getEntries();
-        int componentCount = entries.size();
-
-        logger.debug(
-            "AST: Destructuring " + componentCount + " components from " + initializerType);
-
-        // Check if this destructuring uses custom componentN() functions that might have
-        // dependencies
-        checkDestructuringDependencies(initializerType, componentCount, declaration);
-      }
-
-      super.visitDestructuringDeclaration(declaration);
-    }
-
-    /** Check if destructuring uses custom componentN() functions with external dependencies. */
-    private void checkDestructuringDependencies(
-        String initializerType, int componentCount, KtDestructuringDeclaration declaration) {
-      logger.debug(
-          "AST: Checking destructuring dependencies for "
-              + initializerType
-              + " with "
-              + componentCount
-              + " components");
-
-      // Skip built-in types that have automatic componentN() functions
-      if (isBuiltInDataType(initializerType)) {
-        logger.debug("AST: Skipping built-in data type: " + initializerType);
-        return;
-      }
-
-      // Try to resolve the initializer type to see if it's a custom class
-      String resolvedType = resolveTypeToFqName(initializerType);
-      if (resolvedType != null && !resolvedType.startsWith("kotlin.")) {
-        // This appears to be a custom class - check if it defines componentN() functions
-        logger.debug("AST: Custom type detected for destructuring: " + resolvedType);
-
-        // For destructuring, we don't need to match specific componentN() functions
-        // The componentN() functions have already been processed and their dependencies
-        // added to exportedTypes when we visited them. The destructuring just triggers
-        // the need for those dependencies to be available.
-
-        // Since we're in the same package as the componentN() functions, and those
-        // functions have already added their dependencies to exportedTypes, we don't
-        // need to do anything additional here. The dependencies are already captured.
-
-        logger.debug(
-            "AST: Destructuring of "
-                + resolvedType
-                + " will use componentN() dependencies already captured");
-      }
-    }
-
     private boolean isQualifiedName(String text) {
       return QUALIFIED_NAME.matcher(text).matches();
     }
 
-    /**
-     * Check if a type is a built-in data type that automatically provides componentN() functions.
-     */
-    private boolean isBuiltInDataType(String typeName) {
-      // Built-in types that automatically provide componentN() functions
-      return typeName.equals("Pair")
-          || typeName.equals("Triple")
-          || typeName.startsWith("kotlin.Pair")
-          || typeName.startsWith("kotlin.Triple")
-          ||
-          // Data classes automatically generate componentN() functions,
-          // but we can't easily detect if a class is a data class from just the type name
-          // So we'll be conservative and only skip obviously built-in types
-          false;
-    }
-
-    /** Resolve a type name to its fully qualified name using imports. */
-    private String resolveTypeToFqName(String typeName) {
-      // Try to resolve using imports
-      if (fqImportByNameOrAlias.containsKey(typeName)) {
-        return fqImportByNameOrAlias.get(typeName);
-      }
-
-      // If it's already fully qualified, return as-is
-      if (typeName.contains(".")) {
-        return typeName;
-      }
-
-      // For unresolved types, return null
-      return null;
-    }
-
-    /** Get statistics about destructuring declarations detected during parsing. */
-    public int getDestructuringDeclarationCount() {
-      return detectedDestructuringDeclarations.size();
-    }
-
-    /** Check if a function call is to a known inline function and track its usage. */
-    private void checkInlineFunctionUsage(String functionName) {
-      // This method is kept for potential future use but currently does nothing
-      // since inline functions are now handled through implicit deps
-      logger.debug("AST: Function call detected: " + functionName);
-    }
-
-    /** Check if an extension function is called on a specific receiver type. */
-    private void checkExtensionFunctionCall(String receiverType, String functionName) {
-      // This method is kept for potential future use but currently does nothing
-      // since extension functions are now handled through implicit deps
-      logger.debug("AST: Checking extension function call: " + receiverType + "." + functionName);
-    }
-
-    /** Check if an operator usage corresponds to an extension operator. */
-    private void checkExtensionOperatorUsage(String operator, KtExpression expression) {
-      // This method is kept for potential future use but currently does nothing
-      // since extension operators are now handled through implicit deps
-      logger.debug("AST: Checking extension operator usage: " + operator);
-    }
-
-    /** Map operator tokens to their corresponding function names. */
-    private String mapOperatorToFunctionName(String operator) {
-      switch (operator) {
-        case "PLUS":
-          return "plus";
-        case "MINUS":
-          return "minus";
-        case "MUL":
-          return "times";
-        case "DIV":
-          return "div";
-        case "PERC":
-          return "rem";
-        case "PLUSPLUS":
-          return "inc";
-        case "MINUSMINUS":
-          return "dec";
-        case "EXCL":
-          return "not";
-        case "EQEQ":
-          return "equals";
-        case "GT":
-        case "LT":
-        case "GTEQ":
-        case "LTEQ":
-          return "compareTo";
-        case "IN_KEYWORD":
-        case "NOT_IN":
-          return "contains";
-        case "RANGE":
-          return "rangeTo";
-        case "RANGE_UNTIL":
-          return "rangeUntil";
-        case "PLUSEQ":
-          return "plusAssign";
-        case "MINUSEQ":
-          return "minusAssign";
-        case "MULTEQ":
-          return "timesAssign";
-        case "DIVEQ":
-          return "divAssign";
-        case "PERCEQ":
-          return "remAssign";
-        default:
-          return null;
-      }
-    }
-
-    /** Get the type of an expression using simple heuristics. */
-    private String getSimpleExpressionType(KtExpression expression) {
-      if (expression instanceof KtSimpleNameExpression) {
-        KtSimpleNameExpression simpleExpr = (KtSimpleNameExpression) expression;
-        String name = simpleExpr.getReferencedName();
-
-        if (fqImportByNameOrAlias.containsKey(name)) {
-          return fqImportByNameOrAlias.get(name);
-        }
-
-        switch (name) {
-          case "String":
-            return "java.lang.String";
-          case "Int":
-            return "java.lang.Integer";
-          case "Double":
-            return "java.lang.Double";
-          case "Boolean":
-            return "java.lang.Boolean";
-          case "List":
-            return "java.util.List";
-          case "Set":
-            return "java.util.Set";
-          case "Map":
-            return "java.util.Map";
-          default:
-            return name;
-        }
-      }
-
-      return expression.getText();
-    }
-
     private FqName packageRelativeName(FqName name, KtFile file) {
       return FqNamesUtilKt.tail(name, file.getPackageFqName());
-    }
-
-    private Optional<KtNamedFunction> retrievePossibleMainFunction(KtObjectDeclaration object) {
-      KtClassBody body = object.getBody();
-      for (KtNamedFunction function : body.getFunctions()) {
-        if (hasMainFunctionShape(function)) {
-          return Optional.of(function);
-        }
-      }
-      return Optional.empty();
     }
 
     private boolean hasMainFunctionShape(KtNamedFunction function) {
@@ -951,15 +995,19 @@ public class KtParser {
     }
 
     /**
-     * Records a top-level {@code internal} declaration so dependers can be detected as needing
-     * friend (associate) access. Only top-level symbols are recorded: coupling is
-     * package-to-package and nested members aren't importable on their own. The name must match
-     * what an importer records for {@code import a.b.foo} (see {@link #visitImportDirective}) --
-     * i.e. {@code a.b.foo} for a function/property, not its {@code a.b.FooKt.foo} JVM identity.
+     * Records top-level visibility so grouping can distinguish ambiguous internal imports. Only
+     * top-level symbols are recorded: coupling is package-to-package and nested members aren't
+     * importable on their own. The name must match what an importer records for {@code import
+     * a.b.foo} (see {@link #visitImportDirective}) -- i.e. {@code a.b.foo} for a function/property,
+     * not its {@code a.b.FooKt.foo} JVM identity.
      */
-    private void recordInternalType(KtElement declaration, FqName fqName) {
-      if (fqName != null && isInternal() && isTopLevel(declaration)) {
-        packageData.internalTypes.add(fqName.toString());
+    private void recordTopLevelVisibility(KtElement declaration, FqName fqName) {
+      if (fqName != null && isTopLevel(declaration)) {
+        if (isInternal()) {
+          packageData.internalTypes.add(fqName.toString());
+        } else if (visibilityStack.peek() == Visibility.PUBLIC) {
+          publicTypes.add(fqName.toString());
+        }
       }
     }
 
@@ -987,16 +1035,105 @@ public class KtParser {
       return declaration.getContainingKtFile().getPackageFqName().child(Name.identifier(name));
     }
 
+    private void recordClassAnnotations(KtClassOrObject declaration) {
+      PerClassData data = new PerClassData();
+      annotationNames(declaration).forEach(data::addAnnotation);
+      packageData.perClassData.put(declaration.getFqName().toString(), data);
+    }
+
+    private void recordMethodAnnotations(KtDeclaration method, String name) {
+      PerClassData owner = ownerData(method);
+      if (name != null && owner != null) {
+        annotationNames(method).forEach(annotation -> owner.addMethodAnnotation(name, annotation));
+      }
+    }
+
+    private void recordFieldAnnotations(KtDeclaration field, String name) {
+      PerClassData owner = ownerData(field);
+      if (name != null && owner != null) {
+        annotationNames(field).forEach(annotation -> owner.addFieldAnnotation(name, annotation));
+      }
+    }
+
+    /**
+     * The data of the class that declares {@code member}, or null when that class isn't recorded
+     * (private, local or anonymous), so such members are skipped as their class is.
+     */
+    private PerClassData ownerData(KtDeclaration member) {
+      PsiElement parent = member.getParent();
+      if (member instanceof KtParameter) {
+        parent = parent.getParent();
+      }
+      String owner = null;
+      if (parent instanceof KtFile) {
+        owner = javaClassNameForKtFile((KtFile) parent).toString();
+      } else if (parent instanceof KtPrimaryConstructor) {
+        parent = ((KtPrimaryConstructor) parent).getContainingClassOrObject();
+      } else if (parent instanceof KtClassBody) {
+        parent = parent.getParent();
+      }
+      if (parent instanceof KtClassOrObject && ((KtClassOrObject) parent).getFqName() != null) {
+        owner = ((KtClassOrObject) parent).getFqName().toString();
+      }
+      return owner == null ? null : packageData.perClassData.get(owner);
+    }
+
+    private Stream<String> annotationNames(KtAnnotated annotated) {
+      return annotated.getAnnotationEntries().stream()
+          .map(KtAnnotationEntry::getTypeReference)
+          .filter(Objects::nonNull)
+          .map(this::getRootType)
+          .filter(KtUserType.class::isInstance)
+          .map(KtUserType.class::cast)
+          .flatMap(type -> resolveAnnotationName(type).stream());
+    }
+
+    private Optional<String> resolveAnnotationName(KtUserType type) {
+      String name = reconstructQualifiedName(type);
+      FqName filePackage = type.getContainingKtFile().getPackageFqName();
+      if (isLexicallyDeclaredType(name)) {
+        // Only a file-level declaration has a name we can give; nested and local ones are skipped.
+        return isDeclaredAtFileLevel(type.getContainingKtFile(), name)
+            ? Optional.of(filePackage.child(Name.identifier(name)).asString())
+            : Optional.empty();
+      }
+      return TypeNameResolver.resolveAnnotation(
+          name,
+          fqImportByNameOrAlias,
+          filePackage.isRoot() ? null : filePackage.asString(),
+          KOTLIN_WELL_KNOWN_TYPES,
+          ClasspathParser.JAVA_LANG_TYPES);
+    }
+
     private boolean isJvmStatic(KtAnnotated annotatedThing) {
       return annotatedThing.getAnnotationEntries().stream()
           .anyMatch(entry -> entry.getTypeReference().getTypeText().equals("JvmStatic"));
     }
 
+    private void addExportedSuperTypes(KtClassOrObject declaration) {
+      declaration
+          .getSuperTypeListEntries()
+          .forEach(
+              entry -> {
+                KtTypeReference typeReference = entry.getTypeReference();
+                if (typeReference != null) {
+                  addExportedTypeIfNeeded(typeReference);
+                }
+              });
+    }
+
     private void addExportedTypeIfNeeded(KtTypeReference theType) {
-      KtTypeElement typeElement = getRootType(theType);
-      Optional<String> maybeQualifiedType = tryGetFullyQualifiedName(typeElement);
-      // TODO: Check for java and Kotlin standard library types.
-      maybeQualifiedType.ifPresent(packageData.exportedTypes::add);
+      theType.accept(
+          new KtTreeVisitorVoid() {
+            @Override
+            public void visitTypeReference(KtTypeReference reference) {
+              KtTypeElement typeElement = getRootType(reference);
+              Optional<String> maybeQualifiedType = tryGetFullyQualifiedName(typeElement);
+              // TODO: Check for java and Kotlin standard library types.
+              maybeQualifiedType.ifPresent(packageData.exportedTypes::add);
+              super.visitTypeReference(reference);
+            }
+          });
     }
 
     private KtTypeElement getRootType(KtTypeReference typeReference) {
@@ -1011,34 +1148,81 @@ public class KtParser {
     private Optional<String> tryGetFullyQualifiedName(KtTypeElement typeElement) {
       if (typeElement instanceof KtUserType) {
         KtUserType userType = (KtUserType) typeElement;
-        // FQN type with a qualifier chain (e.g. com.example.Foo): walk the chain.
+        FqName filePackage = typeElement.getContainingKtFile().getPackageFqName();
+        String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
+        // FQN-shaped and alias-qualified types share the resolver so a leading alias wins.
         if (userType.getQualifier() != null) {
-          return Optional.of(reconstructQualifiedName(userType));
+          return resolveTypeName(reconstructQualifiedName(userType), currentPackage);
         }
         String identifier = userType.getReferencedName();
-        if (fqImportByNameOrAlias.containsKey(identifier)) {
-          return Optional.of(fqImportByNameOrAlias.get(identifier));
-        }
-        return Optional.empty();
+        return resolveTypeName(
+            identifier,
+            identifier != null && isLikelyClassName(identifier) ? currentPackage : null);
       }
       return Optional.empty();
     }
 
-    private void recordSamePackageReceiverIfBareClass(
-        KtExpression receiverExpression, KtElement contextElement) {
-      if (!(receiverExpression instanceof KtSimpleNameExpression)) {
+    private static boolean isQualifiedSelector(KtCallExpression call) {
+      return call.getParent() instanceof KtQualifiedExpression
+          && ((KtQualifiedExpression) call.getParent()).getSelectorExpression() == call;
+    }
+
+    private void recordSamePackageClassIfBare(
+        KtExpression nameExpression, KtElement contextElement) {
+      if (!(nameExpression instanceof KtSimpleNameExpression)) {
         return;
       }
-      String name = ((KtSimpleNameExpression) receiverExpression).getReferencedName();
-      // The DQE visitor fires for non-class receivers too (someObject.method()), so the
-      // class-name heuristic is the gate that decides whether to consult the resolver.
+      String name = ((KtSimpleNameExpression) nameExpression).getReferencedName();
+      // Receivers and callees are often values or functions (someObject.method(), listOf()),
+      // so the class-name heuristic is the gate that decides whether to consult the resolver.
       if (!isLikelyClassName(name)) {
         return;
       }
       FqName filePackage = contextElement.getContainingKtFile().getPackageFqName();
       String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
-      TypeNameResolver.resolve(name, fqImportByNameOrAlias, currentPackage, KOTLIN_WELL_KNOWN_TYPES)
-          .ifPresent(packageData.usedTypes::add);
+      resolveTypeName(name, currentPackage).ifPresent(packageData.usedTypes::add);
+    }
+
+    private Optional<String> resolveTypeName(String name, String currentPackage) {
+      if (name == null || isLexicallyDeclaredType(name)) {
+        return Optional.empty();
+      }
+      return TypeNameResolver.resolve(
+          name,
+          fqImportByNameOrAlias,
+          currentPackage,
+          KOTLIN_WELL_KNOWN_TYPES,
+          ClasspathParser.JAVA_LANG_TYPES);
+    }
+
+    private boolean isDeclaredAtFileLevel(KtFile file, String name) {
+      return file.getDeclarations().stream()
+          .anyMatch(
+              declaration ->
+                  declaration instanceof KtClassOrObject
+                      && name.equals(((KtClassOrObject) declaration).getName()));
+    }
+
+    // Nested.Inner is in scope when Nested is, so only the leading segment matters.
+    private boolean isLexicallyDeclaredType(String name) {
+      String outermost = name.split("\\.", 2)[0];
+      return lexicalTypeNames.stream().anyMatch(scope -> scope.contains(outermost));
+    }
+
+    private void pushLexicalTypeNames(List<KtDeclaration> declarations) {
+      lexicalTypeNames.push(
+          declarations.stream()
+              .filter(
+                  declaration ->
+                      declaration instanceof KtClass || declaration instanceof KtObjectDeclaration)
+              .map(KtNamedDeclaration.class::cast)
+              .map(KtNamedDeclaration::getName)
+              .filter(name -> name != null)
+              .collect(Collectors.toUnmodifiableSet()));
+    }
+
+    private void popLexicalTypeNames() {
+      lexicalTypeNames.pop();
     }
 
     private String reconstructQualifiedName(KtUserType userType) {
@@ -1054,9 +1238,123 @@ public class KtParser {
       return String.join(".", parts);
     }
 
+    private String resolveImportedExpressionReceiver(KtExpression receiverExpression) {
+      if (receiverExpression == null) {
+        return null;
+      }
+      String receiver = receiverExpression.getText();
+      int firstDot = receiver.indexOf('.');
+      String firstSegment = firstDot == -1 ? receiver : receiver.substring(0, firstDot);
+      if (isLexicallyDeclaredType(firstSegment)) {
+        return null;
+      }
+      String importedReceiver = fqImportByNameOrAlias.get(firstSegment);
+      if (importedReceiver == null) {
+        return receiver;
+      }
+      if (firstDot == -1) {
+        return importedReceiver;
+      }
+      return importedReceiver + receiver.substring(firstDot);
+    }
+
+    private boolean isPackageQualifiedFunctionReceiver(
+        KtExpression receiverExpression, String resolvedReceiver) {
+      if (resolvedReceiver == null || !isQualifiedName(resolvedReceiver)) {
+        return false;
+      }
+      for (String segment : resolvedReceiver.split("\\.")) {
+        if (!isLowerCaseIdentifier(segment)) {
+          return false;
+        }
+      }
+
+      String receiver = receiverExpression.getText();
+      int firstDot = receiver.indexOf('.');
+      String firstSegment = firstDot == -1 ? receiver : receiver.substring(0, firstDot);
+      KtFile file = receiverExpression.getContainingKtFile();
+      String containingPackage = file.getPackageFqName().asString();
+      int packageFirstDot = containingPackage.indexOf('.');
+      String packageFirstSegment =
+          packageFirstDot == -1
+              ? containingPackage
+              : containingPackage.substring(0, packageFirstDot);
+      if (!firstSegment.equals(packageFirstSegment)) {
+        return false;
+      }
+      if ("this".equals(firstSegment)
+          || "super".equals(firstSegment)
+          || "it".equals(firstSegment)
+          || fqImportByNameOrAlias.containsKey(firstSegment)) {
+        return false;
+      }
+
+      return PsiTreeUtil.findChildrenOfType(file, KtProperty.class).stream()
+              .noneMatch(property -> firstSegment.equals(property.getName()))
+          && PsiTreeUtil.findChildrenOfType(file, KtParameter.class).stream()
+              .noneMatch(parameter -> firstSegment.equals(parameter.getName()))
+          && PsiTreeUtil.findChildrenOfType(file, KtDestructuringDeclarationEntry.class).stream()
+              .noneMatch(entry -> firstSegment.equals(entry.getName()));
+    }
+
+    private boolean isLowerCaseIdentifier(String name) {
+      return name != null
+          && !name.isEmpty()
+          && Character.isLowerCase(name.codePointAt(0))
+          && name.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_');
+    }
+
+    private boolean isPackageQualifiedTypeReceiver(
+        KtExpression receiverExpression, String resolvedReceiver) {
+      if (resolvedReceiver == null) {
+        return false;
+      }
+      if (isQualifiedName(resolvedReceiver)) {
+        return true;
+      }
+      if (!(receiverExpression instanceof KtSimpleNameExpression)
+          || resolvedReceiver.isEmpty()
+          || !Character.isLowerCase(resolvedReceiver.codePointAt(0))
+          || !resolvedReceiver.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')) {
+        return false;
+      }
+
+      String receiverName = ((KtSimpleNameExpression) receiverExpression).getReferencedName();
+      if ("it".equals(receiverName)) {
+        return false;
+      }
+      if (!resolvedReceiver.equals(receiverName)
+          || fqImportByNameOrAlias.containsKey(receiverName)) {
+        return false;
+      }
+      KtFile file = receiverExpression.getContainingKtFile();
+      return PsiTreeUtil.findChildrenOfType(file, KtProperty.class).stream()
+              .noneMatch(property -> receiverName.equals(property.getName()))
+          && PsiTreeUtil.findChildrenOfType(file, KtParameter.class).stream()
+              .noneMatch(parameter -> receiverName.equals(parameter.getName()))
+          && PsiTreeUtil.findChildrenOfType(file, KtDestructuringDeclarationEntry.class).stream()
+              .noneMatch(entry -> receiverName.equals(entry.getName()));
+    }
+
     private FqName javaClassNameForKtFile(KtFile file) {
       FqName filePackage = file.getPackageFqName();
-      String outerClassName = NameUtils.getScriptNameForFile(file.getName()) + "Kt";
+      String outerClassName =
+          file.getFileAnnotationList() == null
+              ? null
+              : file.getFileAnnotationList().getAnnotationEntries().stream()
+                  .filter(
+                      annotation ->
+                          annotation.getShortName() != null
+                              && annotation.getShortName().asString().equals("JvmName"))
+                  .map(KtAnnotationEntry::getText)
+                  .map(FILE_JVM_NAME::matcher)
+                  .filter(Matcher::find)
+                  .map(matcher -> matcher.group(1))
+                  .findFirst()
+                  .orElse(null);
+      if (outerClassName == null) {
+        outerClassName = NameUtils.getScriptNameForFile(file.getName()) + "Kt";
+      }
       return filePackage.child(Name.identifier(outerClassName));
     }
 
@@ -1089,13 +1387,12 @@ public class KtParser {
       return typeText;
     }
 
-    private boolean isObjectLiteralMember(KtNamedDeclaration declaration) {
-      if (!(declaration.getParent() instanceof KtClassBody)) {
+    private boolean isObjectLiteralMember(KtDeclaration declaration) {
+      if (!(declaration.getParent().getParent() instanceof KtObjectDeclaration)) {
         return false;
       }
-      KtClassBody body = (KtClassBody) declaration.getParent();
-      return body.getParent() instanceof KtObjectDeclaration
-          && ((KtObjectDeclaration) body.getParent()).isObjectLiteral();
+      KtObjectDeclaration object = (KtObjectDeclaration) declaration.getParent().getParent();
+      return object.isObjectLiteral();
     }
 
     private FqName getFunctionFqName(KtNamedFunction function) {
@@ -1204,6 +1501,14 @@ public class KtParser {
     }
 
     private void pushState(KtElement element) {
+      if (element instanceof KtTypeParameterListOwner) {
+        KtTypeParameterListOwner owner = (KtTypeParameterListOwner) element;
+        lexicalTypeNames.push(
+            owner.getTypeParameters().stream()
+                .map(KtNamedDeclaration::getName)
+                .filter(name -> name != null)
+                .collect(Collectors.toUnmodifiableSet()));
+      }
       if (element instanceof KtModifierListOwner) {
         KtModifierListOwner modifiedThing = (KtModifierListOwner) element;
         pushVisibility(modifiedThing);
@@ -1214,6 +1519,9 @@ public class KtParser {
       if (element instanceof KtModifierListOwner) {
         popVisibility();
       }
+      if (element instanceof KtTypeParameterListOwner) {
+        popLexicalTypeNames();
+      }
     }
 
     private void pushVisibility(KtModifierListOwner modifiedThing) {
@@ -1221,10 +1529,17 @@ public class KtParser {
         visibilityStack.push(Visibility.PROTECTED);
       } else if (modifiedThing.hasModifier(KtTokens.INTERNAL_KEYWORD)) {
         visibilityStack.push(Visibility.INTERNAL);
+        packageData.hasInternalDeclarations = true;
       } else if (modifiedThing.hasModifier(KtTokens.PRIVATE_KEYWORD)) {
         visibilityStack.push(Visibility.PRIVATE);
       } else {
         visibilityStack.push(Visibility.PUBLIC);
+      }
+    }
+
+    private void recordInternalDeclaration(KtModifierListOwner owner) {
+      if (owner.hasModifier(KtTokens.INTERNAL_KEYWORD)) {
+        packageData.hasInternalDeclarations = true;
       }
     }
 

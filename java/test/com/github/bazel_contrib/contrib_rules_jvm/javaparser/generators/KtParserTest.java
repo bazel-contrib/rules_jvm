@@ -3,6 +3,7 @@ package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -17,9 +18,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,6 +70,442 @@ public class KtParserTest {
     parser = new KtParser();
   }
 
+  @AfterEach
+  public void closeParser() {
+    parser.close();
+  }
+
+  @Test
+  public void defaultJvmStaticDoesNotCreateSamePackageDependency(@TempDir Path root)
+      throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n" + "object Example { @JvmStatic fun task(): Runnable = Runnable {} }");
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertFalse(data.usedTypes.contains("example.JvmStatic"), data.usedTypes.toString());
+    assertFalse(data.usedTypes.contains("example.Runnable"), data.usedTypes.toString());
+  }
+
+  private ParsedPackageData parseKotlin(Path root, String source) throws IOException {
+    Files.createDirectories(root);
+    Path file = root.resolve("Example.kt");
+    Files.writeString(file, source);
+    return parser.parseClasses(List.of(file));
+  }
+
+  @Test
+  public void recordsClassAnnotationsResolvedThroughImportsPackageAndQualifiedNames(
+      @TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package example\n"
+                + "import com.squareup.moshi.JsonClass\n"
+                + "import com.other.Alias as Renamed\n"
+                + "import com.other.Holder\n"
+                + "@JsonClass(generateAdapter = true) class Imported\n"
+                + "@Local class SamePackage\n"
+                + "@com.fq.Qualified class FullyQualified\n"
+                + "@Renamed object Aliased\n"
+                + "@Holder.Nested class Nested\n"
+                + "@Deprecated class BuiltIn\n");
+
+    assertEquals(
+        Set.of("com.squareup.moshi.JsonClass"),
+        data.perClassData.get("example.Imported").annotations);
+    assertEquals(Set.of("example.Local"), data.perClassData.get("example.SamePackage").annotations);
+    assertEquals(
+        Set.of("com.fq.Qualified"), data.perClassData.get("example.FullyQualified").annotations);
+    assertEquals(Set.of("com.other.Alias"), data.perClassData.get("example.Aliased").annotations);
+    assertEquals(
+        Set.of("com.other.Holder.Nested"), data.perClassData.get("example.Nested").annotations);
+    assertEquals(Set.of(), data.perClassData.get("example.BuiltIn").annotations);
+  }
+
+  @Test
+  public void recordsAnnotationsDeclaredInTheSameFile(@TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package example\n"
+                + "annotation class SlowTest\n"
+                + "@SlowTest class Tagged\n"
+                + "class Holder { annotation class Inner }\n");
+
+    assertEquals(Set.of("example.SlowTest"), data.perClassData.get("example.Tagged").annotations);
+    assertFalse(data.usedTypes.contains("example.SlowTest"), data.usedTypes.toString());
+  }
+
+  @Test
+  public void recordsMemberAnnotationsByNameLikeJava(@TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package example\n"
+                + "import a.OnMethod\n"
+                + "import a.OnProperty\n"
+                + "import a.OnParam\n"
+                + "import a.OnCtor\n"
+                + "class Example @OnCtor constructor(@OnParam val param: String) {\n"
+                + "  @OnProperty val property = 1\n"
+                + "  @OnMethod fun method() {}\n"
+                + "}\n");
+
+    PerClassData example = data.perClassData.get("example.Example");
+    assertEquals(Set.of("a.OnMethod"), example.perMethodAnnotations.get("method"));
+    assertEquals(Set.of("a.OnCtor"), example.perMethodAnnotations.get("<init>"));
+    assertEquals(Set.of("a.OnProperty"), example.perFieldAnnotations.get("property"));
+    assertEquals(Set.of("a.OnParam"), example.perFieldAnnotations.get("param"));
+  }
+
+  @Test
+  public void recordsTopLevelCallableAnnotationsOnTheFileFacade(@TempDir Path root)
+      throws IOException {
+    ParsedPackageData data =
+        parseKotlin(root, "package example\nimport a.Marker\n@Marker fun top() {}\n");
+
+    assertEquals(
+        Set.of("a.Marker"),
+        data.perClassData.get("example.ExampleKt").perMethodAnnotations.get("top"));
+  }
+
+  @Test
+  public void doesNotRecordAnnotationsOfPrivateClasses(@TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package example\nimport a.Marker\n"
+                + "@Marker private class Hidden { @Marker fun member() {} }\n");
+
+    assertFalse(data.perClassData.containsKey("example.Hidden"), data.perClassData.toString());
+  }
+
+  @Test
+  public void explicitJvmStaticImportStillResolves(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import custom.JvmStatic\n"
+            + "object Example { @JvmStatic fun task() {} }");
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertTrue(data.usedTypes.contains("custom.JvmStatic"), data.usedTypes.toString());
+    assertFalse(data.usedTypes.contains("example.JvmStatic"), data.usedTypes.toString());
+  }
+
+  @Test
+  public void distinguishesWildcardImportsFromNamedFunctions(@TempDir Path root)
+      throws IOException {
+    Path named = root.resolve("Named.kt");
+    Path wildcard = root.resolve("Wildcard.kt");
+    Files.writeString(named, "package consumer\nimport shared.function\nclass Named");
+    Files.writeString(
+        wildcard,
+        "package consumer\n"
+            + "import shared.function\n"
+            + "import shared.*\n"
+            + "import other.Outer.*\n"
+            + "class Wildcard");
+    ParsedPackageData namedData = parser.parseClasses(List.of(named));
+    assertEquals(Set.of("shared"), namedData.usedPackagesWithoutSpecificTypes);
+    assertEquals(Set.of(), namedData.wildcardImports);
+    ParsedPackageData wildcardData = parser.parseClasses(List.of(wildcard));
+    assertEquals(Set.of("shared.*", "other.Outer.*"), wildcardData.wildcardImports);
+  }
+
+  @Test
+  public void reusedParserKeepsPackagesAndImportsIsolated(@TempDir Path root) throws IOException {
+    Path first = Files.createDirectories(root.resolve("first")).resolve("Example.kt");
+    Path second = Files.createDirectories(root.resolve("second")).resolve("Example.kt");
+    Files.writeString(
+        first, "package first\nimport external.First\nclass Example(val value: First)");
+    Files.writeString(
+        second, "package second\nimport external.Second\nclass Example(val value: Second)");
+    ParsedPackageData firstData = parser.parseClasses(List.of(first));
+    ParsedPackageData secondData = parser.parseClasses(List.of(second));
+    ParsedPackageData repeated = parser.parseClasses(List.of(first));
+
+    assertEquals(Set.of("first"), firstData.packages);
+    assertEquals(Set.of("second"), secondData.packages);
+    assertTrue(firstData.usedTypes.contains("external.First"));
+    assertFalse(firstData.usedTypes.contains("external.Second"));
+    assertTrue(secondData.usedTypes.contains("external.Second"));
+    assertFalse(secondData.usedTypes.contains("external.First"));
+    assertEquals(firstData.packages, repeated.packages);
+    assertEquals(firstData.usedTypes, repeated.usedTypes);
+    assertEquals(firstData.declaredTypes, repeated.declaredTypes);
+    assertEquals(firstData.exportedTypes, repeated.exportedTypes);
+    assertEquals(firstData.perClassData.keySet(), repeated.perClassData.keySet());
+  }
+
+  @Test
+  public void filesKeepImportsIsolatedRegardlessOfOrder(@TempDir Path root) throws IOException {
+    Path imported = root.resolve("Imported.kt");
+    Path samePackage = root.resolve("SamePackage.kt");
+    Files.writeString(
+        imported,
+        "package example\nimport external.Value as Shared\nclass Imported(val value: Shared)");
+    Files.writeString(samePackage, "package example\nclass SamePackage(val value: Shared)");
+    ParsedPackageData expected = parser.parseClasses(List.of(imported));
+    expected.merge(parser.parseClasses(List.of(samePackage)));
+
+    for (List<Path> files :
+        List.of(List.of(imported, samePackage), List.of(samePackage, imported))) {
+      ParsedPackageData actual = parser.parseClasses(files);
+      assertEquals(expected.usedTypes, actual.usedTypes);
+      assertEquals(expected.exportedTypes, actual.exportedTypes);
+      assertEquals(expected.declaredTypes, actual.declaredTypes);
+      assertEquals(expected.perClassData, actual.perClassData);
+    }
+  }
+
+  @Test
+  public void failedRequestDoesNotPoisonReusedParser(@TempDir Path root) throws IOException {
+    assertThrows(
+        RuntimeException.class, () -> parser.parseClasses(List.of(root.resolve("Missing.kt"))));
+    Path valid = root.resolve("Valid.kt");
+    Files.writeString(valid, "package valid\nclass Valid");
+    assertEquals(Set.of("valid.Valid"), parser.parseClasses(List.of(valid)).declaredTypes);
+  }
+
+  @Test
+  public void recordsImportableTypeAliases(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Aliases.kt");
+    Files.writeString(
+        source,
+        "package example\ntypealias PublicAlias = String\n"
+            + "internal typealias InternalAlias = String\nprivate typealias PrivateAlias = String");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("example.PublicAlias", "example.InternalAlias"), data.declaredTypes);
+    assertEquals(Set.of("example.InternalAlias"), data.internalTypes);
+  }
+
+  @Test
+  public void privateNestedTypeIsNotAnExternalUse(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Outer.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "\n"
+            + "class Outer {\n"
+            + "  val data: TestData? = null\n"
+            + "\n"
+            + "  private data class TestData(val value: String)\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("example.Outer"), data.declaredTypes);
+    assertEquals(Set.of(), data.usedTypes);
+  }
+
+  @Test
+  public void qualifiedNestedTypeIsNotAnExternalUse(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Outer.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "\n"
+            + "object Outer {\n"
+            + "  sealed interface Availability {\n"
+            + "    data class Range(val min: Int) : Availability\n"
+            + "  }\n"
+            + "\n"
+            + "  fun describe(availability: Availability): Availability.Range? =\n"
+            + "    when (availability) {\n"
+            + "      is Availability.Range -> Availability.Range(availability.min)\n"
+            + "    }\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of(), data.usedTypes);
+  }
+
+  @Test
+  public void localClassDoesNotExportShadowedImport(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import external.Flag\n"
+            + "\n"
+            + "fun String.example() {\n"
+            + "  class Flag(val value: String)\n"
+            + "  Flag(\"local\")\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("external.Flag"), data.usedTypes);
+    assertEquals(Set.of(), data.exportedTypes);
+  }
+
+  @Test
+  public void localClassScopesPreserveExternalExports(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import external.Before\n"
+            + "import external.After\n"
+            + "\n"
+            + "fun String.example() {\n"
+            + "  Before()\n"
+            + "  class Before\n"
+            + "  Before()\n"
+            + "  run {\n"
+            + "    class After\n"
+            + "    After()\n"
+            + "  }\n"
+            + "  After()\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("external.Before", "external.After"), data.exportedTypes);
+  }
+
+  @Test
+  public void lexicalClassesDoNotResolveToImportedReceivers(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import external.Flag\n"
+            + "\n"
+            + "class Example {\n"
+            + "  class Flag { class Nested }\n"
+            + "\n"
+            + "  fun example() {\n"
+            + "    Flag.Nested()\n"
+            + "    Flag.Nested::class.java\n"
+            + "  }\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("external.Flag"), data.usedTypes);
+  }
+
+  @Test
+  public void localTypesAreNotExternalUses(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "\n"
+            + "class Example {\n"
+            + "  fun parse() {\n"
+            + "    data class Payload(val value: String, val previous: Payload? = null)\n"
+            + "    val value: Payload = Payload(\"value\")\n"
+            + "    listOf<Payload>(value)\n"
+            + "    Payload::class.java\n"
+            + "    run {\n"
+            + "      val outer: Payload = value\n"
+            + "      data class Payload(val count: Int)\n"
+            + "      Payload(1)\n"
+            + "    }\n"
+            + "    Payload(\"after nested block\")\n"
+            + "  }\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of(), data.usedTypes);
+    assertEquals(Set.of("example.Example"), data.declaredTypes);
+    assertEquals(Set.of("example.Example"), data.perClassData.keySet());
+  }
+
+  @Test
+  public void localTypeScopesPreserveExternalUses(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "\n"
+            + "import external.OtherFunction\n"
+            + "\n"
+            + "class Example {\n"
+            + "  fun parse() {\n"
+            + "    BeforeDeclaration()\n"
+            + "    class BeforeDeclaration\n"
+            + "    BeforeDeclaration()\n"
+            + "    run {\n"
+            + "      class AfterBlock\n"
+            + "      AfterBlock()\n"
+            + "    }\n"
+            + "    AfterBlock()\n"
+            + "    class OtherFunction\n"
+            + "  }\n"
+            + "\n"
+            + "  fun outside(): OtherFunction = OtherFunction()\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(
+        Set.of("example.BeforeDeclaration", "example.AfterBlock", "external.OtherFunction"),
+        data.usedTypes);
+    assertEquals(Set.of("external.OtherFunction"), data.exportedTypes);
+  }
+
+  @Test
+  public void kotlinDefaultImportsAreNotSamePackageTypes(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Defaults.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "\n"
+            + "class Defaults {\n"
+            + "  @JvmField val pattern = Regex(\"[a-z]+\")\n"
+            + "  val names = ArrayList<String>()\n"
+            + "  val counts = HashMap<String, Int>()\n"
+            + "  val range: IntRange = IntRange(0, 1)\n"
+            + "\n"
+            + "  val transform: Function1<String, Int>? = null\n"
+            + "\n"
+            + "  @OptIn(ExperimentalStdlibApi::class)\n"
+            + "  fun attempt(): Result<Unit> = Result.success(Unit)\n"
+            + "\n"
+            + "  fun <A : Annotation> describe(annotation: A): String = annotation.toString()\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of(), data.usedTypes);
+  }
+
+  @Test
+  public void anonymousObjectMembersAreNotDeclaredAsPackageSymbols() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("AnonymousObjectMembers.kt"));
+
+    assertTrue(data.usedTypes.contains("com.example.ConfigureDependency"));
+    assertTrue(data.usedTypes.contains("com.example.InstallDependency"));
+    assertTrue(data.usedTypes.contains("com.example.PrivateInstallDependency"));
+    assertTrue(data.usedTypes.contains("com.example.ObjectPropertyDependency"));
+    assertTrue(data.usedTypes.contains("com.example.MutableObjectPropertyDependency"));
+    assertTrue(data.usedTypes.contains("com.example.DelegatedObjectPropertyDependency"));
+    assertEquals(
+        Set.of("workspace.com.gazelle.kotlin.javaparser.generators.ExampleModuleFactory"),
+        data.declaredTypes);
+    assertEquals(
+        Set.of("workspace.com.gazelle.kotlin.javaparser.generators.ExampleModuleFactory"),
+        data.perClassData.keySet());
+  }
+
+  @Test
+  public void closedParserRejectsFurtherRequests() {
+    parser.close();
+    parser.close();
+    assertThrows(IllegalStateException.class, () -> parser.parseClasses(List.of()));
+  }
+
   @Test
   public void topLevelMainFunction() throws IOException {
     ParsedPackageData data = parser.parseClasses(getPathsWithNames("Main.kt"));
@@ -77,6 +516,16 @@ public class KtParserTest {
         Set.of("workspace.com.gazelle.kotlin.javaparser.generators.main"), data.declaredTypes);
     assertEquals(
         Set.of("workspace.com.gazelle.kotlin.javaparser.generators.MainKt"),
+        data.perClassData.keySet());
+  }
+
+  @Test
+  public void fileJvmNameSetsTopLevelFacade() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("JvmNamedMain.kt"));
+
+    assertEquals(Set.of("Osgi"), data.mainClasses);
+    assertEquals(
+        Set.of("workspace.com.gazelle.kotlin.javaparser.generators.Osgi"),
         data.perClassData.keySet());
   }
 
@@ -94,6 +543,17 @@ public class KtParserTest {
     assertEquals(
         Set.of("workspace.com.gazelle.kotlin.javaparser.generators.MainInClass"),
         data.declaredTypes);
+  }
+
+  @Test
+  public void mainInNamedObject() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("MainInNamedObject.kt"));
+
+    assertEquals(Set.of("workspace.com.gazelle.kotlin.javaparser.generators"), data.packages);
+    assertEquals(Set.of("MainInNamedObject"), data.mainClasses);
+    assertEquals(
+        Set.of("workspace.com.gazelle.kotlin.javaparser.generators.MainInNamedObject"),
+        data.perClassData.keySet());
   }
 
   @Test
@@ -116,6 +576,103 @@ public class KtParserTest {
             "example.external.ProtectedReturn",
             "example.external.PublicReturn",
             "example.external.ParameterizedReturn"),
+        data.exportedTypes);
+  }
+
+  @Test
+  public void exportsConstructorPropertyTypesWithoutExportingParameterTypes(@TempDir Path root)
+      throws IOException {
+    Path source = root.resolve("Config.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import external.Masked\n"
+            + "import external.MutableValue\n"
+            + "import external.Hidden\n"
+            + "import external.Input\n"
+            + "class Config(\n"
+            + "  val password: Masked?,\n"
+            + "  var value: MutableValue,\n"
+            + "  private val hidden: Hidden,\n"
+            + "  input: Input,\n"
+            + ")\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(Set.of("external.Masked", "external.MutableValue"), data.exportedTypes);
+    assertTrue(data.usedTypes.containsAll(Set.of("external.Hidden", "external.Input")));
+  }
+
+  @Test
+  public void exportsGenericSignatureTypesWithoutExportingPrivateOrBodyTypes(@TempDir Path root)
+      throws IOException {
+    Path source = root.resolve("Api.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "import external.BodyOnly\n"
+            + "import external.ConstructorValue\n"
+            + "import external.NestedValue\n"
+            + "import external.PrivateOwnerValue\n"
+            + "import external.PrivateValue\n"
+            + "import external.ProtectedValue\n"
+            + "import external.ReturnValue\n"
+            + "class Api(val values: List<ConstructorValue>) {\n"
+            + "  val nestedValues: Map<String, List<NestedValue?>>? = null\n"
+            + "  protected val protectedValues: List<ProtectedValue>? = null\n"
+            + "  fun values(): List<ReturnValue>? = null\n"
+            + "  private val hiddenValues: List<PrivateValue>? = null\n"
+            + "  val label: String = BodyOnly.label()\n"
+            + "}\n"
+            + "private class HiddenApi {\n"
+            + "  val values: List<PrivateOwnerValue>? = null\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(
+        Set.of(
+            "external.ConstructorValue",
+            "external.NestedValue",
+            "external.ProtectedValue",
+            "external.ReturnValue"),
+        data.exportedTypes);
+    assertTrue(
+        data.usedTypes.containsAll(
+            Set.of("external.BodyOnly", "external.PrivateValue", "external.PrivateOwnerValue")));
+  }
+
+  @Test
+  public void exportsSamePackageSignatureTypesWithoutExportingPrivateOrLocalTypes(
+      @TempDir Path root) throws IOException {
+    Path source = root.resolve("Api.kt");
+    Files.writeString(
+        source,
+        "package example\n"
+            + "class Api<T>(val value: ConstructorValue) : SuperOwner<SuperValue>() {\n"
+            + "  val values: List<PropertyValue?>? = null\n"
+            + "  fun values(): List<ReturnValue>? = null\n"
+            + "  fun ownValue(): Nested.Value? = null\n"
+            + "  fun parameter(): T? = null\n"
+            + "  private val hiddenValues: List<PrivateValue>? = null\n"
+            + "  class Nested { class Value }\n"
+            + "}\n"
+            + "object ApiObject : ObjectOwner<ObjectValue>()\n"
+            + "private class HiddenApi : PrivateOwner<PrivateSuperValue>() {\n"
+            + "  val values: List<PrivateOwnerValue>? = null\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(source));
+
+    assertEquals(
+        Set.of(
+            "example.ConstructorValue",
+            "example.ObjectOwner",
+            "example.ObjectValue",
+            "example.PropertyValue",
+            "example.ReturnValue",
+            "example.SuperOwner",
+            "example.SuperValue"),
         data.exportedTypes);
   }
 
@@ -170,6 +727,48 @@ public class KtParserTest {
             pkg + ".internalFunction",
             pkg + ".INTERNAL_CONSTANT"),
         data.internalTypes);
+  }
+
+  @Test
+  public void publicOverloadsPreserveAmbiguousInternalAccess(@TempDir Path root)
+      throws IOException {
+    Path publicSource = root.resolve("Public.kt");
+    Files.writeString(
+        publicSource,
+        "package example\n"
+            + "fun initialize(serviceName: String? = null) = initialize(serviceName, false)\n"
+            + "public fun explicit(value: String) = value\n"
+            + "fun String.extension() = this\n"
+            + "class Container { fun internalOnly() = Unit }\n");
+    Path internalSource = root.resolve("Internal.kt");
+    Files.writeString(
+        internalSource,
+        "package example\n"
+            + "internal fun initialize(serviceName: String?, useDefaults: Boolean) ="
+            + " serviceName\n"
+            + "internal fun explicit(value: String, enabled: Boolean) = value\n"
+            + "internal fun Int.extension() = this\n"
+            + "internal fun internalOnly() = Unit\n"
+            + "internal fun privateOverload(value: String) = value\n"
+            + "private fun privateOverload(value: Int) = value\n");
+
+    for (List<Path> sources :
+        List.of(List.of(publicSource, internalSource), List.of(internalSource, publicSource))) {
+      ParsedPackageData data = parser.parseClasses(sources);
+
+      assertEquals(
+          Set.of(
+              "example.initialize",
+              "example.explicit",
+              "example.extension",
+              "example.internalOnly",
+              "example.privateOverload"),
+          data.internalTypes);
+      assertEquals(
+          Set.of("example.initialize", "example.explicit", "example.extension"),
+          data.ambiguousInternalTypes);
+      assertTrue(data.declaredTypes.contains("example.initialize"));
+    }
   }
 
   @Test
@@ -242,10 +841,91 @@ public class KtParserTest {
     // fully-qualified class reference.
     ParsedPackageData data = parser.parseClasses(getPathsWithNames("CallChainReceivers.kt"));
 
+    assertTrue(
+        data.usedTypes.contains("okio.Buffer"),
+        "Should detect a constructor call through a single-segment package. Found: "
+            + data.usedTypes);
+
     assertFalse(
         data.usedTypes.contains("Value.foo(1).Bar"),
         "Call-chain receivers with parens must not be treated as FQN class references. Found: "
             + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("localReceiver.Buffer"),
+        "Should not treat a local value receiver as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("parameterReceiver.Buffer"),
+        "Should not treat a parameter receiver as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("it.Buffer"),
+        "Should not treat an implicit lambda parameter as a package. Found: " + data.usedTypes);
+  }
+
+  @Test
+  public void testFullyQualifiedTopLevelFunctionDetected() throws IOException {
+    ParsedPackageData data =
+        parser.parseClasses(getPathsWithNames("FullyQualifiedTopLevelFunctions.kt"));
+
+    assertTrue(
+        data.usedTypes.contains("com.example.helpers.doThing"),
+        "Should record the importable top-level function symbol. Found: " + data.usedTypes);
+    assertTrue(
+        data.usedTypes.contains("com.example.Helper"),
+        "Should keep detecting a fully-qualified class receiver. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("com.example.Helper.doThing"),
+        "Should not misclassify a static class call as a top-level function. Found: "
+            + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("valueReceiver.helpers.doThing"),
+        "Should not misclassify a value receiver as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("lineItems.discountList.map"),
+        "Should not misclassify an undeclared member chain as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("javaClass.classLoader.getResourceAsStream"),
+        "Should not misclassify a javaClass member chain as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("builder.data.build"),
+        "Should not misclassify a builder chain as a package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("data.items.map"),
+        "Should not misclassify a data chain as a package. Found: " + data.usedTypes);
+  }
+
+  @Test
+  public void testGenericTypeParametersAreNotClassDependencies() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("GenericTypeParameters.kt"));
+
+    for (String name :
+        List.of(
+            "TProto",
+            "TResult",
+            "TItem",
+            "TReceiver",
+            "TLocal",
+            "TPrivate",
+            "TReified",
+            "TOuter",
+            "TInner")) {
+      String qualifiedName = "com.example.generics." + name;
+      assertFalse(data.usedTypes.contains(qualifiedName), "Type parameter used as class: " + name);
+      assertFalse(
+          data.exportedTypes.contains(qualifiedName), "Type parameter exported as class: " + name);
+    }
+    assertFalse(data.exportedTypes.contains("com.external.Result"));
+    assertTrue(data.usedTypes.contains("com.squareup.wire.Message"));
+    assertTrue(data.usedTypes.contains("com.example.generics.ExternalBound"));
+    assertTrue(data.usedTypes.contains("com.example.generics.ExternalReceiver"));
+    assertTrue(data.usedTypes.contains("com.example.generics.NestedBound"));
+  }
+
+  @Test
+  public void testTypeParameterNamesRemainClassDependenciesOutsideTheirScope() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("TypeParameterScopeExit.kt"));
+
+    assertTrue(data.usedTypes.contains("com.example.generics.TScoped"));
+    assertTrue(data.exportedTypes.contains("com.external.TExported"));
   }
 
   @Test
@@ -337,6 +1017,28 @@ public class KtParserTest {
   }
 
   @Test
+  public void testBareSamePackageConstructorCall() throws IOException {
+    // A constructor call whose type is inferred never reaches visitTypeReference, so a
+    // same-package class in a split package needs the same fallback as a bare receiver.
+    ParsedPackageData data =
+        parser.parseClasses(getPathsWithNames("SamePackageConstructorCall.kt"));
+    String pkg = "workspace.com.gazelle.kotlin.javaparser.generators.";
+
+    assertTrue(
+        data.usedTypes.contains(pkg + "SamePackageConstructed"),
+        "Should detect bare constructor call. Found: " + data.usedTypes);
+    assertTrue(
+        data.usedTypes.contains(pkg + "SamePackageChained"),
+        "Should detect constructor call used as a receiver. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains(pkg + "IllegalStateException"),
+        "Should not treat well-known Kotlin types as same-package. Found: " + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains(pkg + "CapitalisedSelector"),
+        "Should not treat a qualified call's selector as same-package. Found: " + data.usedTypes);
+  }
+
+  @Test
   public void staticImportsTest() throws IOException {
     ParsedPackageData data = parser.parseClasses(getPathsWithNames("StaticImports.kt"));
 
@@ -408,6 +1110,64 @@ public class KtParserTest {
     assertTrue(
         data.exportedTypes.contains("java.util.ArrayList"),
         "Should detect ArrayList from inline function: " + data.exportedTypes);
+  }
+
+  @Test
+  public void nestedImportsAliasesAndJvmDefaults() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("ImportAliases.kt"));
+
+    assertTrue(
+        data.usedTypes.containsAll(
+            Set.of(
+                "com.example.api.Outer",
+                "com.example.api.Outer.SignRequest",
+                "com.example.alias.Outer",
+                "com.example.alias.Outer.Nested",
+                "com.example.deep.Outer",
+                "com.example.deep.Outer.Middle.Deep")));
+    assertTrue(
+        data.exportedTypes.containsAll(
+            Set.of(
+                "com.example.api.Outer.SignRequest",
+                "com.example.alias.Outer",
+                "com.example.deep.Outer.Middle.Deep")));
+    assertFalse(
+        data.usedTypes.stream()
+            .anyMatch(
+                type ->
+                    type.startsWith("proto.")
+                        || type.startsWith("Namespace.")
+                        || type.endsWith(".SignRequest") && type.startsWith("workspace.")));
+
+    String samePackage = "workspace.com.gazelle.kotlin.javaparser.generators.";
+    for (String defaultType :
+        Set.of("Class", "Math", "Suppress", "System", "Thread", "Throws", "Void")) {
+      assertFalse(data.usedTypes.contains(samePackage + defaultType));
+      assertFalse(data.exportedTypes.contains(samePackage + defaultType));
+    }
+  }
+
+  @Test
+  public void ownCapitalizedPackageNamespaceIsNotAType() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("OwnPackageNamespace.kt"));
+    String ownPackage =
+        "workspace.com.gazelle.kotlin.javaparser.generators.queryengines.ExampleQueries";
+
+    assertTrue(data.packages.contains(ownPackage));
+    assertFalse(data.usedTypes.contains(ownPackage));
+    assertFalse(data.exportedTypes.contains(ownPackage));
+  }
+
+  @Test
+  public void defaultAnnotationTypesAreNotSamePackageDependencies() throws IOException {
+    ParsedPackageData data = parser.parseClasses(getPathsWithNames("DefaultAnnotations.kt"));
+
+    assertEquals(
+        Set.of(), data.usedTypes, "Default annotations must not resolve to the local package");
+    assertEquals(Set.of(), data.exportedTypes);
+    assertEquals(
+        Set.of("workspace.com.gazelle.kotlin.javaparser.generators.LocalAnnotation"),
+        data.declaredTypes);
   }
 
   private List<Path> getPathsWithNames(String... names) throws IOException {
@@ -532,5 +1292,60 @@ public class KtParserTest {
         "Should have detected some exported types from componentN() functions");
 
     logger.info("Destructuring detection working correctly!");
+  }
+
+  @Test
+  public void detectsInternalDeclarationsAtAnyNestingDepth(@TempDir Path root) throws IOException {
+    assertTrue(
+        parseKotlin(
+                root.resolve("primary"),
+                "package example\npublic class Foo internal constructor(val x: Int)")
+            .hasInternalDeclarations,
+        "Expected internal primary constructor to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(
+                root.resolve("secondary"),
+                "package example\npublic class Foo { internal constructor(x: Int) {} }")
+            .hasInternalDeclarations,
+        "Expected internal secondary constructor to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(
+                root.resolve("method"),
+                "package example\npublic class Foo { internal fun helper() {} }")
+            .hasInternalDeclarations,
+        "Expected internal method to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(
+                root.resolve("objectProp"),
+                "package example\npublic object Foo { internal val value: Int = 1 }")
+            .hasInternalDeclarations,
+        "Expected internal property on object to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(
+                root.resolve("setter"),
+                "package example\npublic class Foo { var value: Int = 0\n  internal set }")
+            .hasInternalDeclarations,
+        "Expected internal property setter to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(
+                root.resolve("nested"),
+                "package example\npublic class Foo { internal class Nested }")
+            .hasInternalDeclarations,
+        "Expected nested internal class to set hasInternalDeclarations");
+    assertTrue(
+        parseKotlin(root.resolve("topLevel"), "package example\ninternal class TopLevelInternal")
+            .hasInternalDeclarations,
+        "Expected top-level internal class to set hasInternalDeclarations");
+    assertFalse(
+        parseKotlin(
+                root.resolve("publicOnly"),
+                "package example\n"
+                    + "public open class Foo(public val a: Int, private val b: Int) {\n"
+                    + "  protected fun helper() {}\n"
+                    + "  private class Hidden\n"
+                    + "}")
+            .hasInternalDeclarations,
+        "Expected package with only public, private, and protected declarations to have"
+            + " hasInternalDeclarations=false");
   }
 }

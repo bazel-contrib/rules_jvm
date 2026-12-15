@@ -123,7 +123,6 @@ var stdlibPrefixes = []types.PackageName{
 	types.NewPackageName("java"),
 	types.NewPackageName("javax.accessibility"),
 	types.NewPackageName("javax.annotation.processing"),
-	types.NewPackageName("javax.annotation.security"),
 	types.NewPackageName("javax.crypto"),
 	types.NewPackageName("javax.imageio"),
 	types.NewPackageName("javax.lang.model"),

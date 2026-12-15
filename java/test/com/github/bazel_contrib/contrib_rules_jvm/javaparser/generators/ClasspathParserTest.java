@@ -84,6 +84,49 @@ public class ClasspathParserTest {
   }
 
   @Test
+  public void recordsPackageTypeAndStaticWildcardImports(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Consumer.java");
+    Files.writeString(
+        source,
+        "package consumer; import shared.*; import shared.Outer.*; import static shared.Helpers.*;"
+            + " class Consumer {}");
+    var files = List.of(new JavaSource(source));
+    var expected = Set.of("shared.*", "shared.Outer.*", "shared.Helpers.*");
+    assertEquals(expected, parser.parseClasses(files).wildcardImports);
+  }
+
+  @Test
+  public void qualifiesNestedAnnotationsUsingImportedOuterClasses(@TempDir Path directory)
+      throws IOException {
+    Files.writeString(
+        directory.resolve("Example.java"),
+        "package sample;\n"
+            + "import example.Outer;\n"
+            + "import example.Outer.Direct;\n"
+            + "@Outer.ClassMarker\n"
+            + "class Example {\n"
+            + "  @Outer.Nested.FieldMarker @example.OtherMarker Object field;\n"
+            + "  @Outer.MethodMarker @Direct void run() {}\n"
+            + "}\n");
+    ParsedPackageData data = parser.parseClasses(directory, List.of("Example.java"));
+    PerClassData annotations = data.perClassData.get("sample.Example");
+    assertEquals(Set.of("example.Outer.ClassMarker"), annotations.annotations);
+    assertEquals(
+        Set.of("example.Outer.MethodMarker", "example.Outer.Direct"),
+        annotations.perMethodAnnotations.get("run"));
+    assertEquals(
+        Set.of("example.Outer.Nested.FieldMarker", "example.OtherMarker"),
+        annotations.perFieldAnnotations.get("field"));
+  }
+
+  @Test
+  public void reportsMalformedSources(@TempDir Path directory) throws IOException {
+    Files.writeString(directory.resolve("Broken.java"), "class Broken { void method( }");
+    Assertions.assertThrows(
+        IOException.class, () -> parser.parseClasses(directory, List.of("Broken.java")));
+  }
+
+  @Test
   public void simpleTest() throws IOException {
     List<? extends JavaFileObject> files =
         List.of(testFiles.get("/workspace/com/gazelle/java/javaparser/generators/Main.java"));
@@ -198,7 +241,7 @@ public class ClasspathParserTest {
             testFiles.get("/workspace/com/gazelle/java/javaparser/generators/WildcardImport.java"));
     ParsedPackageData data = parser.parseClasses(files);
 
-    assertEquals(Set.of(), data.usedTypes);
+    assertEquals(Set.of("com.google.protobuf.JsonFormat"), data.usedTypes);
     assertEquals(Set.of("com.google.common.primitives"), data.usedPackagesWithoutSpecificTypes);
   }
 
@@ -289,13 +332,8 @@ public class ClasspathParserTest {
                 "/workspace/com/gazelle/java/javaparser/generators/AnnotationFromJavaStandardLibrary.java"));
     ParsedPackageData data = parser.parseClasses(files);
 
-    // Ideally this would resolve to java.lang.Deprecated, but nothing currently does that
-    // resolution.
-    assertEquals(
-        Map.of(
-            "workspace.com.gazelle.java.javaparser.generators.AnnotationFromJavaStandardLibrary",
-            new PerClassData(treeSet("Deprecated"), new TreeMap<>(), new TreeMap<>())),
-        data.perClassData);
+    // java.lang names are never attributed to the current package.
+    assertEquals(Map.of(), data.perClassData);
   }
 
   @Test
@@ -306,12 +344,14 @@ public class ClasspathParserTest {
                 "/workspace/com/gazelle/java/javaparser/generators/AnnotationWithoutImport.java"));
     ParsedPackageData data = parser.parseClasses(files);
 
-    // Ideally this would resolve to a fully-qualified class-name, but we don't currently keep
-    // enough state to do that resolution, so we report what we can.
+    // An unimported annotation is assumed to live in the same package, as it does for Kotlin.
     assertEquals(
         Map.of(
             "workspace.com.gazelle.java.javaparser.generators.AnnotationWithoutImport",
-            new PerClassData(treeSet("WhoKnowsWhereIAmFrom"), new TreeMap<>(), new TreeMap<>())),
+            new PerClassData(
+                treeSet("workspace.com.gazelle.java.javaparser.generators.WhoKnowsWhereIAmFrom"),
+                new TreeMap<>(),
+                new TreeMap<>())),
         data.perClassData);
   }
 
@@ -348,8 +388,7 @@ public class ClasspathParserTest {
 
     Map<String, PerClassData> expectedPerClassMetadata = new TreeMap<>();
     TreeMap<String, SortedSet<String>> expectedPerMethodAnnotations = new TreeMap<>();
-    expectedPerMethodAnnotations.put(
-        "containsValue", treeSet("Override", "javax.annotation.Nullable"));
+    expectedPerMethodAnnotations.put("containsValue", treeSet("javax.annotation.Nullable"));
     // This anonymous inner class really has a name like $1, but we don't know what number it will
     // end up getting given, so we just use the empty string for anonymous inner classes.
     expectedPerClassMetadata.put(
@@ -529,10 +568,107 @@ public class ClasspathParserTest {
   }
 
   @Test
+  public void testLowercaseLocalMemberReceiversAreNotTypes() throws IOException {
+    List<? extends JavaFileObject> files =
+        List.of(
+            testFiles.get(
+                "/workspace/com/gazelle/java/javaparser/generators/MethodReceiverTypes.java"));
+    ParsedPackageData data = parser.parseClasses(files);
+
+    assertEquals(
+        Set.of(
+            "com.example.ImportedOuter",
+            "com.example.UUID",
+            "com.example.Utility",
+            "workspace.com.gazelle.java.javaparser.generators.Outer",
+            "workspace.com.gazelle.java.javaparser.generators.Outer.Inner",
+            "workspace.com.gazelle.java.javaparser.generators.SamePackageHelper"),
+        data.usedTypes);
+    assertFalse(data.usedTypes.contains("jsonResp.TransmissionResults"));
+    assertFalse(data.usedTypes.contains("record.AddressLine1"));
+  }
+
+  @Test
+  public void recordsSamePackageStaticFieldReceivers(@TempDir Path directory) throws IOException {
+    Files.writeString(
+        directory.resolve("Consumer.java"),
+        "package sample;\n"
+            + "class Consumer {\n"
+            + "  boolean matches(Object record, Object jsonResp) {\n"
+            + "    return SampleState.ACTIVE == SampleState.INACTIVE\n"
+            + "        || Settings.DEFAULT == record.AddressLine1\n"
+            + "        || Settings.DEFAULT == jsonResp.TransmissionResults;\n"
+            + "  }\n"
+            + "}\n");
+    ParsedPackageData data = parser.parseClasses(directory, List.of("Consumer.java"));
+    assertEquals(Set.of("sample.SampleState", "sample.Settings"), data.usedTypes);
+  }
+
+  @Test
+  public void recordsQualifiedThisReceivers(@TempDir Path directory) throws IOException {
+    for (String expression :
+        List.of(
+            "Consumer.this",
+            "Consumer.this.field",
+            "Consumer.this.method()",
+            "sample.Consumer.this",
+            "sample.Consumer.this.field",
+            "sample.Consumer.this.method()")) {
+      assertQualifiedReceiverTypes(directory, expression);
+    }
+  }
+
+  @Test
+  public void recordsQualifiedSuperReceivers(@TempDir Path directory) throws IOException {
+    for (String expression :
+        List.of(
+            "Consumer.super.field",
+            "Consumer.super.method()",
+            "sample.Consumer.super.field",
+            "sample.Consumer.super.method()")) {
+      assertQualifiedReceiverTypes(directory, expression);
+    }
+  }
+
+  private void assertQualifiedReceiverTypes(Path directory, String expression) throws IOException {
+    Files.writeString(
+        directory.resolve("Consumer.java"),
+        "package sample;\n"
+            + "class Consumer extends Parent {\n"
+            + "  Object field;\n"
+            + "  Object method() { return null; }\n"
+            + "  class Inner {\n"
+            + "    Object value() { return "
+            + expression
+            + "; }\n"
+            + "  }\n"
+            + "}\n");
+    var expected = Set.of("sample.Consumer", "sample.Parent");
+    assertEquals(
+        expected, parser.parseClasses(directory, List.of("Consumer.java")).usedTypes, expression);
+  }
+
+  @Test
+  public void recordsQualifiedInterfaceSuperReceivers(@TempDir Path directory) throws IOException {
+    Files.writeString(
+        directory.resolve("Consumer.java"),
+        "package sample;\n"
+            + "import external.Imported;\n"
+            + "class Consumer implements Imported, SamePackage {\n"
+            + "  void run() {\n"
+            + "    this.toString();\n"
+            + "    super.toString();\n"
+            + "    Imported.super.run();\n"
+            + "    SamePackage.super.run();\n"
+            + "  }\n"
+            + "}\n");
+    var expected = Set.of("external.Imported", "sample.SamePackage");
+    assertEquals(expected, parser.parseClasses(directory, List.of("Consumer.java")).usedTypes);
+  }
+
+  @Test
   public void testStaticImportNestedClass() throws IOException {
-    // Static imports register only the parent class in `usedTypes` but don't
-    // put the nested class name into `currentFileImports`. So a bare reference to
-    // `Inner` as a type resolves via same-package fallback instead of the import.
+    // Explicit static imports make nested types available as bare type owners.
     List<? extends JavaFileObject> files =
         List.of(
             testFiles.get(
@@ -541,7 +677,22 @@ public class ClasspathParserTest {
 
     // Should contain the nested class FQN from the static import, not a
     // same-package fallback like workspace.com.gazelle...Inner
-    assertEquals(Set.of("com.example.Outer", "com.example.Outer.Inner"), data.usedTypes);
+    assertEquals(
+        Set.of("com.example.Outer", "com.example.Outer.Inner", "com.example.Outer.android_process"),
+        data.usedTypes);
+  }
+
+  @Test
+  public void testLowercaseLocalNestedOwner() throws IOException {
+    List<? extends JavaFileObject> files =
+        List.of(
+            testFiles.get(
+                "/workspace/com/gazelle/java/javaparser/generators/LowercaseLocalNestedOwner.java"));
+    ParsedPackageData data = parser.parseClasses(files);
+
+    assertTrue(
+        data.usedTypes.contains("workspace.com.gazelle.java.javaparser.generators.sample_record"));
+    assertFalse(data.usedTypes.contains("sample_record.Builder"));
   }
 
   @Test
@@ -585,6 +736,65 @@ public class ClasspathParserTest {
 
       verify(observableFm).close();
     }
+  }
+
+  @Test
+  public void batchReusesAndClosesSingleFileManager(@TempDir Path tempDir) throws IOException {
+    Files.writeString(tempDir.resolve("First.java"), "package demo; public class First {}");
+    Files.writeString(tempDir.resolve("Second.java"), "package demo; public class Second {}");
+
+    JavaCompiler realCompiler = ToolProvider.getSystemJavaCompiler();
+    try (StandardJavaFileManager realFm = realCompiler.getStandardFileManager(null, null, null)) {
+      @SuppressWarnings("PMD.CloseResource")
+      StandardJavaFileManager observableFm =
+          mock(StandardJavaFileManager.class, withSettings().defaultAnswer(delegatesTo(realFm)));
+      JavaCompiler mockCompiler = mock(JavaCompiler.class);
+      when(mockCompiler.getStandardFileManager(any(), any(), any())).thenReturn(observableFm);
+      when(mockCompiler.getTask(any(), any(), any(), any(), any(), any()))
+          .thenAnswer(
+              inv ->
+                  realCompiler.getTask(
+                      inv.getArgument(0),
+                      inv.getArgument(1),
+                      inv.getArgument(2),
+                      inv.getArgument(3),
+                      inv.getArgument(4),
+                      inv.getArgument(5)));
+
+      try (ClasspathParser.Batch batch = parser.openBatch(mockCompiler)) {
+        ParsedPackageData first = batch.parseClasses(tempDir, List.of("First.java"));
+        ParsedPackageData second = batch.parseClasses(tempDir, List.of("Second.java"));
+        assertEquals(Set.of("demo.First"), first.declaredTypes);
+        assertEquals(Set.of("demo.Second"), second.declaredTypes);
+      }
+
+      verify(mockCompiler).getStandardFileManager(any(), any(), any());
+      verify(observableFm).close();
+    }
+  }
+
+  @Test
+  public void genericReturnTypesExportArguments(@TempDir Path tempDir) throws IOException {
+    Files.writeString(
+        tempDir.resolve("GenericExports.java"),
+        "package demo;\n"
+            + "import example.Container;\n"
+            + "import example.Item;\n"
+            + "import example.Nested;\n"
+            + "import example.Direct;\n"
+            + "public interface GenericExports {\n"
+            + "  Container<Item> single();\n"
+            + "  Container<Nested<Item>> nested();\n"
+            + "  Container<Item>[] array();\n"
+            + "  Direct direct();\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(tempDir, List.of("GenericExports.java"));
+
+    assertEquals(Set.of("example.Item", "example.Direct"), data.exportedTypes);
+    assertEquals(
+        Set.of("example.Container", "example.Item", "example.Nested", "example.Direct"),
+        data.usedTypes);
   }
 
   private <T> TreeSet<T> treeSet(T... values) {

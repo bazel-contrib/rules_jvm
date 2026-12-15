@@ -1,6 +1,7 @@
 package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 
 import static com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators.ClassNames.isLikelyClassName;
+import static com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators.ClassNames.isLikelyClassNameInImportPath;
 import static javax.lang.model.element.Modifier.PRIVATE;
 import static javax.lang.model.element.Modifier.PUBLIC;
 import static javax.lang.model.element.Modifier.STATIC;
@@ -42,6 +43,8 @@ import java.util.TreeSet;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.lang.model.type.TypeKind;
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
@@ -52,7 +55,7 @@ import org.slf4j.LoggerFactory;
 public class ClasspathParser {
   private static final Logger logger = LoggerFactory.getLogger(ClasspathParser.class);
 
-  private static final Set<String> JAVA_LANG_TYPES =
+  static final Set<String> JAVA_LANG_TYPES =
       Set.of(
           // Primitive wrappers
           "Boolean",
@@ -165,10 +168,37 @@ public class ClasspathParser {
     return parseClasses(compiler, directory, files);
   }
 
+  public Batch openBatch() {
+    return openBatch(compiler);
+  }
+
+  @VisibleForTesting
+  Batch openBatch(JavaCompiler compiler) {
+    return new Batch(compiler);
+  }
+
   @VisibleForTesting
   ParsedPackageData parseClasses(JavaCompiler compiler, Path directory, List<String> files)
       throws IOException {
-    try (StandardJavaFileManager fileManager = compiler.getStandardFileManager(null, null, null)) {
+    try (Batch batch = openBatch(compiler)) {
+      return batch.parseClasses(directory, files);
+    }
+  }
+
+  public ParsedPackageData parseClasses(List<? extends JavaFileObject> files) throws IOException {
+    return parseFileGatherDependencies(compiler, null, files);
+  }
+
+  public final class Batch implements AutoCloseable {
+    private final JavaCompiler batchCompiler;
+    private final StandardJavaFileManager fileManager;
+
+    private Batch(JavaCompiler compiler) {
+      this.batchCompiler = compiler;
+      this.fileManager = compiler.getStandardFileManager(null, null, null);
+    }
+
+    public ParsedPackageData parseClasses(Path directory, List<String> files) throws IOException {
       List<? extends JavaFileObject> objectFiles =
           files.stream()
               .map(directory::resolve)
@@ -177,26 +207,30 @@ public class ClasspathParser {
               .flatMap(List::stream)
               .collect(Collectors.toList());
       // This happens when Gazelle is run in module mode, it wants to process the module level
-      // directory, which would not
-      // have any files. This is not an error, and should just be skipped. The IOException is caught
-      // the next level up,
-      // logged, and ignored.
+      // directory, which would not have any files. This is not an error, and should just be
+      // skipped. The IOException is caught the next level up, logged, and ignored.
       if (objectFiles.isEmpty()) {
         logger.debug("JavaTools: No files given to parse, skipping directory: {}", directory);
         throw new IOException("No files to process");
       }
-      return parseFileGatherDependencies(compiler, objectFiles);
+      return parseFileGatherDependencies(batchCompiler, fileManager, objectFiles);
+    }
+
+    @Override
+    public void close() throws IOException {
+      fileManager.close();
     }
   }
 
-  public ParsedPackageData parseClasses(List<? extends JavaFileObject> files) throws IOException {
-    return parseFileGatherDependencies(compiler, files);
-  }
-
   private ParsedPackageData parseFileGatherDependencies(
-      JavaCompiler compiler, Iterable<? extends JavaFileObject> compUnits) throws IOException {
+      JavaCompiler compiler,
+      @Nullable StandardJavaFileManager fileManager,
+      Iterable<? extends JavaFileObject> compUnits)
+      throws IOException {
     ParsedPackageData data = new ParsedPackageData();
-    JavacTask task = (JavacTask) compiler.getTask(null, null, null, OPTIONS, null, compUnits);
+    DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+    JavacTask task =
+        (JavacTask) compiler.getTask(null, fileManager, diagnostics, OPTIONS, null, compUnits);
     try {
       ClassScanner scanner = new ClassScanner(data);
       for (CompilationUnitTree compileUnitTree : task.parse()) {
@@ -206,7 +240,12 @@ public class ClasspathParser {
       logger.error("JavaTools unable to read file(s)", ioException);
       throw ioException;
     } catch (Exception exception) {
-      logger.error("JavaTools failed to parse {}, skipping file", compUnits, exception);
+      throw new IOException("JavaTools failed to parse " + compUnits, exception);
+    }
+    for (Diagnostic<? extends JavaFileObject> diagnostic : diagnostics.getDiagnostics()) {
+      if (diagnostic.getKind() == Diagnostic.Kind.ERROR) {
+        throw new IOException(diagnostic.toString());
+      }
     }
     return data;
   }
@@ -251,6 +290,7 @@ public class ClasspathParser {
       // This prevents inner/nested class references from being treated as
       // same-package cross-target dependencies.
       collectLocalClassNames(t);
+      registerLocalTopLevelClassImports(t);
 
       return super.visitCompilationUnit(t, v);
     }
@@ -266,6 +306,27 @@ public class ClasspathParser {
           return super.visitClass(t, v);
         }
       }.scan(compilationUnit, null);
+    }
+
+    private void registerLocalTopLevelClassImports(CompilationUnitTree compilationUnit) {
+      String packageName =
+          compilationUnit.getPackageName() == null
+              ? null
+              : compilationUnit.getPackageName().toString();
+      for (Tree declaration : compilationUnit.getTypeDecls()) {
+        if (!(declaration instanceof ClassTree)) {
+          continue;
+        }
+        String simpleName = ((ClassTree) declaration).getSimpleName().toString();
+        if (simpleName.isEmpty()) {
+          continue;
+        }
+        String qualifiedName =
+            packageName == null || packageName.isEmpty()
+                ? simpleName
+                : packageName + "." + simpleName;
+        currentFileImports.put(simpleName, qualifiedName);
+      }
     }
 
     @Override
@@ -290,6 +351,9 @@ public class ClasspathParser {
       logger.debug(
           "JavaTools: found import static {}: {}", i.isStatic(), i.getQualifiedIdentifier());
       String name = i.getQualifiedIdentifier().toString();
+      if (name.endsWith(".*")) {
+        data.wildcardImports.add(name);
+      }
       if (i.isStatic()) {
         String staticPackage = name.substring(0, name.lastIndexOf('.'));
         data.usedTypes.add(staticPackage);
@@ -298,19 +362,26 @@ public class ClasspathParser {
         // that later type references resolve to the import rather than falling through
         // to the same-package catch-all in checkFullyQualifiedType.
         String lastComponent = name.substring(name.lastIndexOf('.') + 1);
+        currentFileImports.put(lastComponent, name);
         if (isLikelyClassName(lastComponent)) {
-          currentFileImports.put(lastComponent, name);
           data.usedTypes.add(name);
         }
       } else if (name.endsWith(".*")) {
         String wildcardPackage = name.substring(0, name.lastIndexOf('.'));
-        data.usedPackagesWithoutSpecificTypes.add(wildcardPackage);
+        String lastComponent = wildcardPackage.substring(wildcardPackage.lastIndexOf('.') + 1);
+        if (isLikelyClassNameInImportPath(lastComponent, true)) {
+          // A non-static on-demand import may target nested types of a class,
+          // for example `import com.google.protobuf.JsonFormat.*`.
+          data.usedTypes.add(wildcardPackage);
+        } else {
+          data.usedPackagesWithoutSpecificTypes.add(wildcardPackage);
+        }
       } else {
         String[] parts = i.getQualifiedIdentifier().toString().split("\\.");
         currentFileImports.put(parts[parts.length - 1], i.getQualifiedIdentifier().toString());
         data.usedTypes.add(name);
       }
-      return super.visitImport(i, v);
+      return null;
     }
 
     @Override
@@ -331,14 +402,7 @@ public class ClasspathParser {
       }
       handleAnnotations(t.getModifiers().getAnnotations());
       for (AnnotationTree annotation : t.getModifiers().getAnnotations()) {
-        String annotationClassName = annotation.getAnnotationType().toString();
-        String importedFullyQualified = currentFileImports.get(annotationClassName);
-        String currentFullyQualifiedClass = currentFullyQualifiedClassName();
-        if (importedFullyQualified != null) {
-          noteAnnotatedClass(currentFullyQualifiedClass, importedFullyQualified);
-        } else {
-          noteAnnotatedClass(currentFullyQualifiedClass, annotationClassName);
-        }
+        annotationName(annotation).ifPresent(name -> perClassData().addAnnotation(name));
       }
       Void ret = super.visitClass(t, v);
       popOrThrow(t);
@@ -393,16 +457,8 @@ public class ClasspathParser {
       }
 
       for (AnnotationTree annotation : m.getModifiers().getAnnotations()) {
-        String annotationClassName = annotation.getAnnotationType().toString();
-        String importedFullyQualified = currentFileImports.get(annotationClassName);
-        String currentFullyQualifiedClass = currentFullyQualifiedClassName();
-        if (importedFullyQualified != null) {
-          noteAnnotatedMethod(
-              currentFullyQualifiedClass, m.getName().toString(), importedFullyQualified);
-        } else {
-          noteAnnotatedMethod(
-              currentFullyQualifiedClass, m.getName().toString(), annotationClassName);
-        }
+        annotationName(annotation)
+            .ifPresent(name -> perClassData().addMethodAnnotation(m.getName().toString(), name));
       }
 
       Void ret = super.visitMethod(m, v);
@@ -420,13 +476,16 @@ public class ClasspathParser {
     public Void visitMethodInvocation(MethodInvocationTree node, Void v) {
       if (node.getMethodSelect() instanceof MemberSelectTree) {
         ExpressionTree container = ((MemberSelectTree) node.getMethodSelect()).getExpression();
-        maybeRecordMethodReceiverType(container);
+        maybeRecordMemberReceiverType(container);
       }
       return super.visitMethodInvocation(node, v);
     }
 
-    private void maybeRecordMethodReceiverType(ExpressionTree container) {
-      String receiverTypeName = methodReceiverTypeName(container);
+    private void maybeRecordMemberReceiverType(ExpressionTree container) {
+      if (isLowercaseUnimportedOneDotReceiver(container)) {
+        return;
+      }
+      String receiverTypeName = memberReceiverTypeName(container);
       if (receiverTypeName == null) {
         return;
       }
@@ -438,8 +497,23 @@ public class ClasspathParser {
       }
     }
 
+    private boolean isLowercaseUnimportedOneDotReceiver(ExpressionTree container) {
+      if (!(container instanceof MemberSelectTree)) {
+        return false;
+      }
+      ExpressionTree root = ((MemberSelectTree) container).getExpression();
+      if (root.getKind() != Tree.Kind.IDENTIFIER) {
+        return false;
+      }
+      String rootName = root.toString();
+      if (rootName.isEmpty() || currentFileImports.containsKey(rootName)) {
+        return false;
+      }
+      return Character.isLowerCase(rootName.codePointAt(0));
+    }
+
     @Nullable
-    private String methodReceiverTypeName(ExpressionTree container) {
+    private String memberReceiverTypeName(ExpressionTree container) {
       if (container instanceof MemberSelectTree) {
         return ((MemberSelectTree) container).getIdentifier().toString();
       }
@@ -455,9 +529,12 @@ public class ClasspathParser {
 
     @Override
     public Void visitMemberSelect(MemberSelectTree node, Void v) {
-      // Foo.class — the expression part is a type reference.
-      if (node.getIdentifier().toString().equals("class")) {
+      // These qualifiers are types even when their names start with a package.
+      String identifier = node.getIdentifier().toString();
+      if (identifier.equals("class") || identifier.equals("this") || identifier.equals("super")) {
         checkFullyQualifiedType(node.getExpression());
+      } else {
+        maybeRecordMemberReceiverType(node.getExpression());
       }
       return super.visitMemberSelect(node, v);
     }
@@ -479,16 +556,9 @@ public class ClasspathParser {
       // Local variables inside methods shouldn't be treated as fields.
       if (isDirectlyInClass()) {
         for (AnnotationTree annotation : node.getModifiers().getAnnotations()) {
-          String annotationClassName = annotation.getAnnotationType().toString();
-          String importedFullyQualified = currentFileImports.get(annotationClassName);
-          String currentFullyQualifiedClass = currentFullyQualifiedClassName();
-          if (importedFullyQualified != null) {
-            noteAnnotatedField(
-                currentFullyQualifiedClass, node.getName().toString(), importedFullyQualified);
-          } else {
-            noteAnnotatedField(
-                currentFullyQualifiedClass, node.getName().toString(), annotationClassName);
-          }
+          annotationName(annotation)
+              .ifPresent(
+                  name -> perClassData().addFieldAnnotation(node.getName().toString(), name));
         }
       }
 
@@ -584,43 +654,17 @@ public class ClasspathParser {
       return Joiner.on('.').join(parts);
     }
 
-    private void noteAnnotatedClass(
-        String annotatedFullyQualifiedClassName, String annotationFullyQualifiedClassName) {
-      if (!data.perClassData.containsKey(annotatedFullyQualifiedClassName)) {
-        data.perClassData.put(annotatedFullyQualifiedClassName, new PerClassData());
-      }
-      data.perClassData
-          .get(annotatedFullyQualifiedClassName)
-          .annotations
-          .add(annotationFullyQualifiedClassName);
+    private Optional<String> annotationName(AnnotationTree annotation) {
+      return TypeNameResolver.resolveAnnotation(
+          annotation.getAnnotationType().toString(),
+          currentFileImports,
+          currentPackage,
+          JAVA_LANG_TYPES);
     }
 
-    private void noteAnnotatedMethod(
-        String annotatedFullyQualifiedClassName,
-        String methodName,
-        String annotationFullyQualifiedClassName) {
-      if (!data.perClassData.containsKey(annotatedFullyQualifiedClassName)) {
-        data.perClassData.put(annotatedFullyQualifiedClassName, new PerClassData());
-      }
-      PerClassData classData = data.perClassData.get(annotatedFullyQualifiedClassName);
-      if (!classData.perMethodAnnotations.containsKey(methodName)) {
-        classData.perMethodAnnotations.put(methodName, new TreeSet<>());
-      }
-      classData.perMethodAnnotations.get(methodName).add(annotationFullyQualifiedClassName);
-    }
-
-    private void noteAnnotatedField(
-        String annotatedFullyQualifiedClassName,
-        String fieldName,
-        String annotationFullyQualifiedClassName) {
-      if (!data.perClassData.containsKey(annotatedFullyQualifiedClassName)) {
-        data.perClassData.put(annotatedFullyQualifiedClassName, new PerClassData());
-      }
-      PerClassData classData = data.perClassData.get(annotatedFullyQualifiedClassName);
-      if (!classData.perFieldAnnotations.containsKey(fieldName)) {
-        classData.perFieldAnnotations.put(fieldName, new TreeSet<>());
-      }
-      classData.perFieldAnnotations.get(fieldName).add(annotationFullyQualifiedClassName);
+    private PerClassData perClassData() {
+      return data.perClassData.computeIfAbsent(
+          currentFullyQualifiedClassName(), unused -> new PerClassData());
     }
   }
 }
