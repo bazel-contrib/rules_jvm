@@ -415,8 +415,14 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 		}
 	}
 
+	// A suite-mode directory with helper sources but no tests would get a java_test_suite whose
+	// only content is its "<suite>-test-lib" helper library. Emit a plain testonly java_library
+	// instead, as file mode does. Skipped when production sources share the directory, since the
+	// library name would collide.
+	helperOnly := cfg.TestMode() == "suite" && testJavaFiles.Len() == 0 && testHelperJavaFiles.Len() > 0 && productionJavaFiles.Len() == 0 && allJavaSources(testHelperJavaFiles)
+
 	if cfg.GenerateBinary() {
-		l.processJavaBinary(args.File, args.Rel, allMains, testHelperJavaFiles, &res, cfg)
+		l.processJavaBinary(args.File, args.Rel, allMains, testHelperJavaFiles, helperOnly, &res, cfg)
 	}
 
 	// We add special packages to point to testonly libraries which - this accumulates them,
@@ -428,8 +434,8 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 	})
 
 	if testHelperJavaFiles.Len() > 0 {
-		// Suites generate their own helper library.
-		if cfg.TestMode() == "file" {
+		// Suites generate their own helper library, unless there are no tests.
+		if cfg.TestMode() == "file" || helperOnly {
 			srcs := make([]string, 0, testHelperJavaFiles.Len())
 			packages := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 
@@ -462,7 +468,7 @@ func (l javaLang) GenerateRules(args language.GenerateArgs) language.GenerateRes
 	allTestRelatedSrcs := testJavaFiles.Clone()
 	allTestRelatedSrcs.AddAll(testHelperJavaFiles)
 
-	if allTestRelatedSrcs.Len() > 0 {
+	if allTestRelatedSrcs.Len() > 0 && !helperOnly {
 		switch cfg.TestMode() {
 		case "file":
 			for _, tf := range testJavaFiles.SortedSlice() {
@@ -1110,7 +1116,7 @@ func (l javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	}
 }
 
-func (l javaLang) processJavaBinary(file *rule.File, rel string, allMains *sorted_set.SortedSet[types.ClassName], testHelperJavaFiles *sorted_set.SortedSet[javaFile], res *language.GenerateResult, cfg *javaconfig.Config) {
+func (l javaLang) processJavaBinary(file *rule.File, rel string, allMains *sorted_set.SortedSet[types.ClassName], testHelperJavaFiles *sorted_set.SortedSet[javaFile], helperOnly bool, res *language.GenerateResult, cfg *javaconfig.Config) {
 	var testHelperJavaClasses *sorted_set.SortedSet[types.ClassName]
 	for _, m := range allMains.SortedSlice() {
 		// Lazily populate because java_binaries are pretty rare
@@ -1124,7 +1130,9 @@ func (l javaLang) processJavaBinary(file *rule.File, rel string, allMains *sorte
 		libName := cfg.MapLibraryName(filepath.Base(rel))
 		if testHelperJavaClasses.Contains(m) {
 			isTestOnly = true
-			libName = testHelperLibname(libName)
+			if !helperOnly {
+				libName = testHelperLibname(libName)
+			}
 		}
 		l.generateJavaBinary(file, m, libName, isTestOnly, res)
 	}
@@ -1339,6 +1347,18 @@ func labelsToStrings(labels []label.Label) []string {
 		out[idx] = l.String()
 	}
 	return out
+}
+
+// allJavaSources reports whether every file is a .java file. Kotlin test sources are not
+// recognized as tests by IsJavaTestFile, so they land in the helper set and still need
+// java_test_suite.
+func allJavaSources(files *sorted_set.SortedSet[javaFile]) bool {
+	for _, f := range files.SortedSlice() {
+		if filepath.Ext(f.pathRelativeToBazelWorkspaceRoot) != ".java" {
+			return false
+		}
+	}
+	return true
 }
 
 func testHelperLibname(targetName string) string {
