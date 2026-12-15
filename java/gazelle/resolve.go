@@ -1,8 +1,11 @@
 package gazelle
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -168,9 +171,78 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 	jr.populateAttr(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
 	jr.populateAttr(c, packageConfig, r, "exports", resolveInput.ExportedPackageNames, resolveInput.ExportedClassNames, ix, isTestRule, from, resolveInput.PackageNames)
 
+	if ruleHasKotlinSources(r) {
+		jr.addMavenCompileCompanions(c, packageConfig, r, resolveInput, from)
+	}
+
 	jr.populateAssociatesAttr(c, ix, resolveInput, r, isTestRule, from)
 
 	jr.populatePluginsAttr(c, ix, resolveInput, packageConfig, from, isTestRule, r)
+}
+
+// addMavenCompileCompanions puts the same-package dependency companions of a
+// selected Maven artifact on a Kotlin rule's direct compile classpath. It runs
+// after normal resolution so directives, workspace targets, and exact class
+// ownership still choose the root; the Maven graph can only supplement a root
+// that normal resolution actually selected.
+func (jr *Resolver) addMavenCompileCompanions(c *config.Config, pc *javaconfig.Config, r *rule.Rule, resolveInput types.ResolveInput, from label.Label) {
+	compileResolver, ok := jr.lang.mavenResolver.(maven.CompileResolver)
+	if !ok {
+		return
+	}
+
+	packages := make(map[types.PackageName]struct{})
+	for _, packageSet := range []*sorted_set.SortedSet[types.PackageName]{
+		resolveInput.ImportedPackageNames,
+		resolveInput.ExportedPackageNames,
+	} {
+		if packageSet == nil {
+			continue
+		}
+		for _, pkg := range packageSet.SortedSlice() {
+			packages[pkg] = struct{}{}
+		}
+	}
+	for _, classSet := range []*sorted_set.SortedSet[types.ClassName]{
+		resolveInput.ImportedClasses,
+		resolveInput.ExportedClassNames,
+	} {
+		if classSet == nil {
+			continue
+		}
+		for _, className := range classSet.SortedSlice() {
+			packages[className.PackageName()] = struct{}{}
+		}
+	}
+
+	deps := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+	selected := make([]label.Label, 0, len(r.AttrStrings("deps"))+len(r.AttrStrings("exports")))
+	for _, attrName := range []string{"deps", "exports"} {
+		for _, raw := range r.AttrStrings(attrName) {
+			parsed, err := label.Parse(raw)
+			if err != nil {
+				jr.lang.logger.Error().Err(err).Str("attr", attrName).Str("value", raw).Stringer("from", from).Msg("error converting Kotlin attribute to label")
+				jr.lang.hasHadErrors = true
+				return
+			}
+			selected = append(selected, parsed.Abs(from.Repo, from.Pkg))
+			if attrName == "deps" {
+				deps.Add(simplifyLabel(c.RepoName, parsed, from))
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return
+	}
+
+	sortedPackages := slices.Collect(maps.Keys(packages))
+	slices.SortFunc(sortedPackages, func(a, b types.PackageName) int { return cmp.Compare(a.Name, b.Name) })
+	for _, pkg := range sortedPackages {
+		for _, companion := range compileResolver.CompileCompanions(pkg, selected, pc.ExcludedArtifacts(), pc.MavenRepositoryName()) {
+			deps.Add(simplifyLabel(c.RepoName, companion, from))
+		}
+	}
+	setLabelAttrIncludingExistingValues(r, "deps", deps)
 }
 
 // populateAssociatesAttr makes a Kotlin test target a friend (associate) of the production
@@ -257,7 +329,92 @@ func ruleIsTestOnly(r *rule.Rule) bool {
 	return false
 }
 
+// resolveKotlinReflectionFunctionClass handles Kotlin reflection function types
+// synthesized by the compiler. kotlin-reflect provides these built-ins without
+// corresponding class entries for Maven's exact-class index.
+func resolveKotlinReflectionFunctionClass(pc *javaconfig.Config, className types.ClassName) label.Label {
+	const prefix = "kotlin.reflect.KFunction"
+	name := className.FullyQualifiedClassName()
+	if !strings.HasPrefix(name, prefix) {
+		return label.NoLabel
+	}
+
+	functionArity := strings.TrimPrefix(name, prefix)
+	if functionArity == "" {
+		return label.NoLabel
+	}
+	for _, digit := range functionArity {
+		if digit < '0' || digit > '9' {
+			return label.NoLabel
+		}
+	}
+
+	return maven.LabelFromArtifact(pc.MavenRepositoryName(), "org.jetbrains.kotlin:kotlin-reflect")
+}
+
+// resolveMavenWholePackageClass is the last class-level fallback after exact
+// Maven ownership and workspace/CrossResolver ownership have both missed.
+// It lets compact whole-package Maven index entries participate without
+// overriding a class that the current workspace defines.
+func (jr *Resolver) resolveMavenWholePackageClass(pc *javaconfig.Config, className types.ClassName) (label.Label, error) {
+	if l := resolveKotlinReflectionFunctionClass(pc, className); l != label.NoLabel {
+		return l, nil
+	}
+
+	excludedArtifacts := pc.ExcludedArtifacts()
+	mavenRepositoryName := pc.MavenRepositoryName()
+	packageName := className.PackageName()
+	l, err := jr.lang.mavenResolver.Resolve(packageName, excludedArtifacts, mavenRepositoryName)
+	if err == nil {
+		return l, nil
+	}
+	if !isMavenPackageMissOrAmbiguity(err) {
+		return label.NoLabel, err
+	}
+
+	seen := map[string]struct{}{packageName.Name: {}}
+	parts := strings.Split(className.FullyQualifiedClassName(), ".")
+	for i := len(parts) - 1; i > 0; i-- {
+		candidateName := strings.Join(parts[:i], ".")
+		if _, ok := seen[candidateName]; ok {
+			continue
+		}
+		seen[candidateName] = struct{}{}
+		candidatePackage := types.NewPackageName(candidateName)
+		l, err = jr.lang.mavenResolver.Resolve(candidatePackage, excludedArtifacts, mavenRepositoryName)
+		if err == nil {
+			return l, nil
+		}
+		if !isMavenPackageMissOrAmbiguity(err) {
+			return label.NoLabel, err
+		}
+	}
+	return label.NoLabel, nil
+}
+
+func isMavenPackageMissOrAmbiguity(err error) bool {
+	var noExternal *maven.NoExternalImportsError
+	var multipleExternal *maven.MultipleExternalImportsError
+	return errors.As(err, &noExternal) || errors.As(err, &multipleExternal)
+}
+
+func findClassRuleWithOverride(c *config.Config, className types.ClassName) (label.Label, bool) {
+	exactName := className.FullyQualifiedClassName()
+	importSpec := resolve.ImportSpec{Lang: languageName, Imp: exactName}
+	if ol, found := resolve.FindRuleWithOverride(c, importSpec, languageName); found {
+		return ol, true
+	}
+
+	outerName := className.FullyQualifiedOuterClassName()
+	if outerName == exactName {
+		return label.NoLabel, false
+	}
+	importSpec.Imp = outerName
+	return resolve.FindRuleWithOverride(c, importSpec, languageName)
+}
+
 func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) {
+	hasKotlinSources := ruleHasKotlinSources(r)
 	labels := sorted_set.NewSortedSetFn[label.Label]([]label.Label{}, sorted_set.LabelLess)
 
 	// Build a map of package -> classes for efficient lookup during class-level resolution
@@ -272,7 +429,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 	for _, imp := range requiredPackageNames.SortedSlice() {
 		// rules_kotlin supplies the Kotlin standard library implicitly, but Java rules do
 		// not. Only suppress kotlin.* dependencies for targets that contain Kotlin sources.
-		if ruleHasKotlinSources(r) && kotlin.IsStdlib(imp) {
+		if hasKotlinSources && kotlin.IsStdlib(imp) {
 			continue
 		}
 
@@ -288,8 +445,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 		hasClassOverrides := false
 		if len(classesByPackage[imp]) > 0 {
 			for _, className := range classesByPackage[imp] {
-				classImportSpec := resolve.ImportSpec{Lang: languageName, Imp: className.FullyQualifiedClassName()}
-				if _, found := resolve.FindRuleWithOverride(c, classImportSpec, languageName); found {
+				if _, found := findClassRuleWithOverride(c, className); found {
 					hasClassOverrides = true
 					break
 				}
@@ -307,8 +463,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 
 			for _, className := range classesByPackage[imp] {
 				// Check for explicit resolve directive for this specific class first
-				classImportSpec := resolve.ImportSpec{Lang: languageName, Imp: className.FullyQualifiedClassName()}
-				if ol, found := resolve.FindRuleWithOverride(c, classImportSpec, languageName); found {
+				if ol, found := findClassRuleWithOverride(c, className); found {
 					labels.Add(simplifyLabel(c.RepoName, ol, from))
 					continue
 				}
@@ -321,6 +476,13 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 				if l == label.NoLabel {
 					l = jr.resolveSingleClass(c, pc, className, ix, from, isTestRule)
 				}
+				if l == label.NoLabel {
+					l, err = jr.resolveMavenWholePackageClass(pc, className)
+					if err != nil {
+						jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
+						continue
+					}
+				}
 				if l != label.NoLabel {
 					labels.Add(simplifyLabel(c.RepoName, l, from))
 				}
@@ -329,7 +491,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 		}
 
 		// Try package-level resolution first (fast path)
-		dep, ambiguous := jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, ownPackageNames, pkgClasses)
+		dep, ambiguous := jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, hasKotlinSources, ownPackageNames, pkgClasses)
 		if dep != label.NoLabel {
 			labels.Add(simplifyLabel(c.RepoName, dep, from))
 
@@ -379,8 +541,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 			resolvedAny := false
 			for _, className := range classesByPackage[imp] {
 				// Check for explicit resolve directive for this specific class first
-				classImportSpec := resolve.ImportSpec{Lang: languageName, Imp: className.FullyQualifiedClassName()}
-				if ol, found := resolve.FindRuleWithOverride(c, classImportSpec, languageName); found {
+				if ol, found := findClassRuleWithOverride(c, className); found {
 					labels.Add(simplifyLabel(c.RepoName, ol, from))
 					resolvedAny = true
 					continue
@@ -396,6 +557,13 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 				}
 				if l == label.NoLabel && isTestRule {
 					l = jr.resolveTestSuiteHelperClass(c, imp, className, ix, from)
+				}
+				if l == label.NoLabel {
+					l, err = jr.resolveMavenWholePackageClass(pc, className)
+					if err != nil {
+						jr.lang.logger.Warn().Err(err).Str("class", className.FullyQualifiedClassName()).Msg("error resolving class")
+						continue
+					}
 				}
 				if l != label.NoLabel {
 					labels.Add(simplifyLabel(c.RepoName, l, from))
@@ -508,7 +676,7 @@ func setLabelAttrIncludingExistingValues(r *rule.Rule, attrName string, labels *
 
 // resolveSinglePackageWithAmbiguity resolves a package import and returns whether there was ambiguity.
 // When ambiguous is true and out is NoLabel, the caller should attempt class-level resolution.
-func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string) (out label.Label, ambiguous bool) {
+func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, kotlinSources bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string) (out label.Label, ambiguous bool) {
 	cacheKey := types.NewResolvableJavaPackage(imp, false, false)
 	importSpec := resolve.ImportSpec{Lang: languageName, Imp: cacheKey.String()}
 	if ol, found := resolve.FindRuleWithOverride(c, importSpec, languageName); found {
@@ -544,8 +712,9 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 
 	jr.lang.logger.Debug().Str("parsedImport", imp.Name).Stringer("from", from).Msg("not found yet")
 
+	cacheResult := true
 	defer func() {
-		if out != label.NoLabel {
+		if cacheResult && out != label.NoLabel {
 			jr.internalCache.Add(cacheKey, out)
 		}
 	}()
@@ -572,12 +741,23 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 		if errors.As(err, &noExternal) {
 			// do not fail, the package might be provided elsewhere
 		} else if errors.As(err, &multipleExternal) {
+			if kotlinSources && len(pkgClasses) == 0 {
+				if compileResolver, ok := jr.lang.mavenResolver.(maven.CompileResolver); ok {
+					group, compileErr := compileResolver.ResolveCompilePackage(imp, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+					if compileErr == nil && len(group) > 0 {
+						// This mode is Kotlin-specific, so do not let its root leak
+						// through the package cache to a later Java-only rule.
+						cacheResult = false
+						return group[0], false
+					}
+				}
+			}
 			// Maven has multiple options (split package) - check if class-level resolution is available
 			if len(pkgClasses) > 0 {
-				// Only signal ambiguity if we have class index data for at least one class
+				// Class lookup errors also need the caller's class-level resolution path.
 				for _, className := range pkgClasses {
 					cls := types.NewClassName(imp, className)
-					if resolved, _ := jr.lang.mavenResolver.ResolveClass(cls, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); resolved != label.NoLabel {
+					if resolved, err := jr.lang.mavenResolver.ResolveClass(cls, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil || resolved != label.NoLabel {
 						return label.NoLabel, true
 					}
 				}
@@ -635,7 +815,7 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 }
 
 func (jr *Resolver) resolveSinglePackage(c *config.Config, pc *javaconfig.Config, imp types.PackageName, ix *resolve.RuleIndex, from label.Label, isTestRule bool, ownPackageNames *sorted_set.SortedSet[types.PackageName], pkgClasses []string) (out label.Label) {
-	out, _ = jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, ownPackageNames, pkgClasses)
+	out, _ = jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, false, ownPackageNames, pkgClasses)
 	return out
 }
 
@@ -695,8 +875,7 @@ func (jr *Resolver) buildPackageClassIndex(c *config.Config, pkg types.PackageNa
 func (jr *Resolver) resolveSingleClass(c *config.Config, pc *javaconfig.Config, className types.ClassName, ix *resolve.RuleIndex, from label.Label, isTestRule bool) (out label.Label) {
 	imp := className.FullyQualifiedClassName()
 	// Check for manual override first
-	importSpec := resolve.ImportSpec{Lang: languageName, Imp: imp}
-	if ol, found := resolve.FindRuleWithOverride(c, importSpec, languageName); found {
+	if ol, found := findClassRuleWithOverride(c, className); found {
 		return ol
 	}
 
