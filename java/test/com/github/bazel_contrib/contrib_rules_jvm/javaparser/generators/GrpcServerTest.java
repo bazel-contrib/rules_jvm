@@ -10,8 +10,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.gazelle.java.javaparser.v0.CacheIdentityRequest;
-import com.gazelle.java.javaparser.v0.CacheIdentityResponse;
+import com.gazelle.java.javaparser.v0.GetCacheIdentityRequest;
+import com.gazelle.java.javaparser.v0.GetCacheIdentityResponse;
 import com.gazelle.java.javaparser.v0.Package;
 import com.gazelle.java.javaparser.v0.ParseJavaPackagesRequest;
 import com.gazelle.java.javaparser.v0.ParseJavaPackagesResponse;
@@ -91,13 +91,13 @@ class GrpcServerTest {
   }
 
   @Test
-  void cacheIdentityFingerprintsTheRuntimeClasspath(@TempDir Path workspace) {
+  void getCacheIdentityFingerprintsTheRuntimeClasspath(@TempDir Path workspace) {
     TimeoutHandler timeout = new TimeoutHandler(0);
     try (var service = new GrpcServer.GrpcService(workspace, timeout)) {
-      var first = new RecordingObserver<CacheIdentityResponse>();
-      var second = new RecordingObserver<CacheIdentityResponse>();
-      service.cacheIdentity(CacheIdentityRequest.getDefaultInstance(), first);
-      service.cacheIdentity(CacheIdentityRequest.getDefaultInstance(), second);
+      var first = new RecordingObserver<GetCacheIdentityResponse>();
+      var second = new RecordingObserver<GetCacheIdentityResponse>();
+      service.getCacheIdentity(GetCacheIdentityRequest.getDefaultInstance(), first);
+      service.getCacheIdentity(GetCacheIdentityRequest.getDefaultInstance(), second);
       assertTrue(first.completed);
       assertEquals(64, first.value.getIdentity().length());
       assertEquals(first.value, second.value);

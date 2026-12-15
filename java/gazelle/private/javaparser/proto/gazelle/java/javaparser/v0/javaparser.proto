@@ -10,7 +10,7 @@ option java_package = "com.gazelle.java.javaparser.v0";
 // java and Kotlin parsers.
 service JavaParser {
   // Fingerprint the running parser and its dependencies for metadata reuse.
-  rpc CacheIdentity(CacheIdentityRequest) returns (CacheIdentityResponse) {}
+  rpc GetCacheIdentity(GetCacheIdentityRequest) returns (GetCacheIdentityResponse) {}
   // Parse a Java or Kotlin package.
   rpc ParsePackage(ParsePackageRequest) returns (Package) {}
 
@@ -18,8 +18,8 @@ service JavaParser {
   rpc ParseJavaPackages(ParseJavaPackagesRequest) returns (ParseJavaPackagesResponse) {}
 }
 
-message CacheIdentityRequest {}
-message CacheIdentityResponse {
+message GetCacheIdentityRequest {}
+message GetCacheIdentityResponse {
   string identity = 1;
 }
 

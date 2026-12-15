@@ -332,7 +332,7 @@ func (r *Runner) openCache(root, dir string, budget int64) (*parseCache, error) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	identity, err := r.rpc.CacheIdentity(ctx, &pb.CacheIdentityRequest{})
+	identity, err := r.rpc.GetCacheIdentity(ctx, &pb.GetCacheIdentityRequest{})
 	if err != nil {
 		return nil, err
 	}

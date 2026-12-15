@@ -2,8 +2,8 @@ package com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 
-import com.gazelle.java.javaparser.v0.CacheIdentityRequest;
-import com.gazelle.java.javaparser.v0.CacheIdentityResponse;
+import com.gazelle.java.javaparser.v0.GetCacheIdentityRequest;
+import com.gazelle.java.javaparser.v0.GetCacheIdentityResponse;
 import com.gazelle.java.javaparser.v0.JavaParserGrpc;
 import com.gazelle.java.javaparser.v0.Package;
 import com.gazelle.java.javaparser.v0.Package.Builder;
@@ -25,7 +25,6 @@ import io.grpc.stub.StreamObserver;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -204,8 +203,9 @@ public class GrpcServer {
     }
 
     @Override
-    public void cacheIdentity(
-        CacheIdentityRequest request, StreamObserver<CacheIdentityResponse> responseObserver) {
+    public void getCacheIdentity(
+        GetCacheIdentityRequest request,
+        StreamObserver<GetCacheIdentityResponse> responseObserver) {
       timeoutHandler.startedRequest();
       try {
         Set<Path> classpath = new LinkedHashSet<>();
@@ -226,11 +226,8 @@ public class GrpcServer {
                 .map(name -> name + "=" + System.getProperty(name, ""))
                 .collect(Collectors.joining("\n"));
         responseObserver.onNext(
-            CacheIdentityResponse.newBuilder()
-                .setIdentity(
-                    parserIdentity(
-                        new ArrayList<>(classpath),
-                        runtime + ManagementFactory.getRuntimeMXBean().getInputArguments()))
+            GetCacheIdentityResponse.newBuilder()
+                .setIdentity(parserIdentity(new ArrayList<>(classpath), runtime))
                 .build());
         responseObserver.onCompleted();
       } catch (Exception ex) {
