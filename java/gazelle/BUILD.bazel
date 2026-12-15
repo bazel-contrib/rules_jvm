@@ -87,6 +87,7 @@ go_test(
     size = "medium",
     timeout = "short",
     srcs = [
+        "configure_batch_test.go",
         "configure_test.go",
         "export_boundary_api_test.go",
         "generate_test.go",
@@ -98,6 +99,7 @@ go_test(
     embed = [":gazelle"],
     deps = [
         "//java/gazelle/javaconfig",
+        "//java/gazelle/private/javaparser",
         "//java/gazelle/private/maven",
         "//java/gazelle/private/sorted_set",
         "//java/gazelle/private/types",

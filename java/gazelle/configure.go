@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
@@ -25,6 +26,11 @@ type Configurer struct {
 	annotationToWrapper   annotationToWrapper
 	mavenInstallFile      string
 	mavenIndexFile        string
+	javaBatchSize         int
+	javaParserWorkers     int
+	javaCacheDir          string
+	javaCacheSize         int
+	javaSourceRoots       []javaparser.SourceRoot
 }
 
 func NewConfigurer(lang *javaLang) *Configurer {
@@ -36,6 +42,10 @@ func NewConfigurer(lang *javaLang) *Configurer {
 }
 
 func (jc *Configurer) RegisterFlags(fs *flag.FlagSet, cmd string, c *config.Config) {
+	fs.StringVar(&jc.javaCacheDir, "java-parser-cache-dir", "", "Directory for persistent Java/Kotlin metadata; defaults to the user cache directory.")
+	fs.IntVar(&jc.javaCacheSize, "java-parser-cache-size", 32, "Parser cache disk budget in MiB, including atomic replacement; 0 disables caching.")
+	fs.IntVar(&jc.javaBatchSize, "java-batch-size", 512, "Maximum Java packages per parallel parser request; 0 disables prefetch.")
+	fs.IntVar(&jc.javaParserWorkers, "java-parser-workers", 0, "Maximum concurrent parser requests; 0 uses available CPUs, including container limits.")
 	fs.Var(&jc.annotationToAttribute, "java-annotation-to-attribute", "Mapping of annotations (on test classes) to attributes which should be set for that test rule. Examples: com.example.annotations.FlakyTest=flaky=True com.example.annotations.SlowTest=timeout=\"long\"")
 	fs.Var(&jc.annotationToWrapper, "java-annotation-to-wrapper", "Mapping of annotations (on test classes) to wrapper rules which should be used around the test rule. Example: com.example.annotations.RequiresNetwork=@some//wrapper:file.bzl=requires_network")
 	fs.StringVar(&jc.mavenInstallFile, "java-maven-install-file", "", "Path of the maven_install.json file. Defaults to \"maven_install.json\".")
@@ -44,6 +54,22 @@ func (jc *Configurer) RegisterFlags(fs *flag.FlagSet, cmd string, c *config.Conf
 
 func (jc *Configurer) CheckFlags(fs *flag.FlagSet, c *config.Config) error {
 	installJavaExportResolver(c, jc.lang.Resolver.(*Resolver))
+	if jc.javaCacheSize < 0 {
+		return fmt.Errorf("java-parser-cache-size must not be negative")
+	}
+	if jc.javaParserWorkers < 0 {
+		return fmt.Errorf("java-parser-workers must not be negative")
+	}
+	if jc.javaBatchSize < 0 {
+		return fmt.Errorf("java-batch-size must not be negative")
+	}
+	if jc.javaBatchSize > 0 {
+		var err error
+		jc.javaSourceRoots, err = javaSourceRootsFromFlags(fs, c)
+		if err != nil {
+			return err
+		}
+	}
 	cfgs := jc.initRootConfig(c)
 	for annotation, kv := range jc.annotationToAttribute {
 		for k, v := range kv {
@@ -60,6 +86,45 @@ func (jc *Configurer) CheckFlags(fs *flag.FlagSet, c *config.Config) error {
 		cfgs[""].SetMavenIndexFile(jc.mavenIndexFile)
 	}
 	return nil
+}
+
+func javaSourceRootsFromFlags(fs *flag.FlagSet, c *config.Config) ([]javaparser.SourceRoot, error) {
+	recursiveFlag := fs.Lookup("r")
+	if recursiveFlag == nil {
+		return nil, nil
+	}
+	recursive := recursiveFlag.Value.(flag.Getter).Get().(bool)
+	repoRoot, err := filepath.EvalSymlinks(c.RepoRoot)
+	if err != nil {
+		return nil, err
+	}
+	args := fs.Args()
+	if len(args) == 0 {
+		args = []string{"."}
+	}
+	roots := make([]javaparser.SourceRoot, 0, len(args))
+	for _, arg := range args {
+		directory := arg
+		if !filepath.IsAbs(directory) {
+			directory = filepath.Join(c.WorkDir, directory)
+		}
+		directory, err = filepath.EvalSymlinks(directory)
+		if err != nil {
+			return nil, err
+		}
+		rel, err := filepath.Rel(repoRoot, directory)
+		if err != nil {
+			return nil, err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("Java source root %q is outside the repository", arg)
+		}
+		if rel == "." {
+			rel = ""
+		}
+		roots = append(roots, javaparser.SourceRoot{Rel: filepath.ToSlash(rel), Recursive: recursive})
+	}
+	return roots, nil
 }
 
 func (jc *Configurer) KnownDirectives() []string {
@@ -311,10 +376,12 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 	}
 
 	if jc.lang.parser == nil {
-		runner, err := javaparser.NewRunner(jc.lang.logger, c.RepoRoot, jc.lang.javaLogLevel)
+		runner, err := javaparser.NewRunner(jc.lang.logger, c.RepoRoot, jc.lang.javaLogLevel, jc.javaParserWorkers)
 		if err != nil {
 			jc.lang.logger.Fatal().Err(err).Msg("could not start javaparser")
 		}
+		runner.EnableCache(c.RepoRoot, jc.javaCacheDir, int64(jc.javaCacheSize)<<20)
+		runner.StartPrefetch(c, jc.javaSourceRoots, jc.javaBatchSize)
 		jc.lang.parser = runner
 	}
 
