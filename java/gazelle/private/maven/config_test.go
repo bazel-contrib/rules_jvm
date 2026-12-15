@@ -1,6 +1,8 @@
 package maven
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -117,5 +119,70 @@ func Test_loadConfiguration_v3(t *testing.T) {
 		"com.google.common.util.concurrent",
 		"com.google.common.xml",
 		"com.google.thirdparty.publicsuffix",
+	})
+}
+
+func Test_loadConfiguration_v4(t *testing.T) {
+	cfg, err := loadConfiguration("testdata/v4_maven_install.json")
+	require.NoError(t, err)
+
+	require.ElementsMatch(t, cfg.ListDependencies(), []string{
+		"android.arch.core:runtime:aar",
+		"com.example:lib",
+		"com.example:lib:jar:test-fixtures",
+		"com.google.code.findbugs:jsr305",
+		"com.google.errorprone:error_prone_annotations",
+		"com.google.guava:failureaccess",
+		"com.google.guava:guava",
+		"com.google.guava:guava-bom",
+		"com.google.guava:listenablefuture",
+		"com.google.j2objc:j2objc-annotations",
+		"com.google.protobuf:protoc:exe:linux-x86_64",
+		"net.sf.json-lib:json-lib",
+		"net.sf.json-lib:json-lib:jar:jdk15",
+		"org.checkerframework:checker-qual",
+	})
+
+	require.Equal(t, "com.google.guava:guava:31.1-jre", cfg.GetDependencyCoordinates("com.google.guava:guava"))
+	require.Equal(t, "android.arch.core:runtime:aar:1.1.1", cfg.GetDependencyCoordinates("android.arch.core:runtime:aar"))
+	require.Equal(t, "com.example:lib:jar:test-fixtures:1.0", cfg.GetDependencyCoordinates("com.example:lib:jar:test-fixtures"))
+	require.Equal(t, "com.google.protobuf:protoc:exe:linux-x86_64:3.21.12", cfg.GetDependencyCoordinates("com.google.protobuf:protoc:exe:linux-x86_64"))
+	require.Equal(t, "com.google.guava:guava-bom:31.1-jre", cfg.GetDependencyCoordinates("com.google.guava:guava-bom"))
+	require.Nil(t, cfg.ListDependencyPackages("com.google.guava:guava"))
+	require.Nil(t, cfg.ListDependencyClasses("com.google.guava:guava"))
+}
+
+func Test_loadConfiguration_v4_minimalAndErrors(t *testing.T) {
+	writeTemp := func(t *testing.T, content string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "maven_install.json")
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+		return p
+	}
+
+	t.Run("minimal empty v4", func(t *testing.T) {
+		cfg, err := loadConfiguration(writeTemp(t, `{"version": "4", "artifacts": []}`))
+		require.NoError(t, err)
+		require.Empty(t, cfg.ListDependencies())
+	})
+
+	t.Run("invalid row length", func(t *testing.T) {
+		_, err := loadConfiguration(writeTemp(t, `{"version": "4", "artifacts": [["g:a:1", "sha"]]}`))
+		require.Error(t, err)
+	})
+
+	t.Run("null coordinate", func(t *testing.T) {
+		_, err := loadConfiguration(writeTemp(t, `{"version": "4", "artifacts": [[null, null, 1]]}`))
+		require.Error(t, err)
+	})
+
+	t.Run("invalid coordinate", func(t *testing.T) {
+		_, err := loadConfiguration(writeTemp(t, `{"version": "4", "artifacts": [["g:a", null, 1]]}`))
+		require.Error(t, err)
+	})
+
+	t.Run("duplicate identity", func(t *testing.T) {
+		_, err := loadConfiguration(writeTemp(t, `{"version": "4", "artifacts": [["g:a:1", null, 1], ["g:a:2", null, 2]]}`))
+		require.Error(t, err)
 	})
 }

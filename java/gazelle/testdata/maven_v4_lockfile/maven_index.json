@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "packages": {
+    "com.example:android-ui:aar": [
+      "com.example.ui"
+    ]
+  },
+  "split_package_classes": {
+    "com.example:widgets": {
+      "com.example.widgets": [
+        "Widget"
+      ]
+    },
+    "com.example:widgets:jar:test-fixtures": {
+      "com.example.widgets": [
+        "WidgetFixtures"
+      ]
+    }
+  }
+}
