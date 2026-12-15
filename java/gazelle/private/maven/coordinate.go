@@ -65,3 +65,67 @@ func parseIndexKey(key string) (*coordinate, error) {
 	}
 	return c, nil
 }
+
+// parseExternalCoordinate parses a Gradle external dependency coordinate used in
+// rules_jvm_external v4 lock files:
+//
+//	group:artifact:version[:classifier][@packaging]
+//
+// See https://github.com/bazel-contrib/rules_jvm_external/blob/master/private/rules/lock_file_records.bzl
+func parseExternalCoordinate(s string) (*coordinate, error) {
+	coordPart, packaging, hasPackaging := strings.Cut(s, "@")
+	if hasPackaging && (packaging == "" || strings.ContainsAny(packaging, "@:")) {
+		return nil, fmt.Errorf("invalid Gradle external coordinate %q: invalid packaging", s)
+	}
+
+	parts := strings.Split(coordPart, ":")
+	if len(parts) < 3 || len(parts) > 4 {
+		return nil, fmt.Errorf("invalid Gradle external coordinate %q: expected group:artifact:version[:classifier][@packaging]", s)
+	}
+	for _, p := range parts {
+		if p == "" {
+			return nil, fmt.Errorf("invalid Gradle external coordinate %q: empty component", s)
+		}
+	}
+
+	c := &coordinate{
+		GroupID:    parts[0],
+		ArtifactID: parts[1],
+		Version:    parts[2],
+	}
+	if len(parts) == 4 {
+		c.Classifier = parts[3]
+	}
+	if hasPackaging {
+		c.Type = packaging
+	}
+	return c, nil
+}
+
+// identityKey returns the versionless canonical identity key matching
+// rules_jvm_external's to_key / Coordinates.asKey():
+//
+//	group:artifact[:packaging[:classifier]]
+//
+// where packaging and classifier are omitted when default ("jar" or empty).
+func (c *coordinate) identityKey() string {
+	packaging := c.Type
+	if packaging == "" {
+		packaging = "jar"
+	}
+	if c.Classifier != "" && c.Classifier != "jar" {
+		return fmt.Sprintf("%s:%s:%s:%s", c.GroupID, c.ArtifactID, packaging, c.Classifier)
+	}
+	if packaging != "jar" {
+		return fmt.Sprintf("%s:%s:%s", c.GroupID, c.ArtifactID, packaging)
+	}
+	return fmt.Sprintf("%s:%s", c.GroupID, c.ArtifactID)
+}
+
+// mavenCoordinate returns the coordinate in colon-separated Maven form accepted
+// by ParseCoordinate:
+//
+//	group:artifact[:packaging[:classifier]]:version
+func (c *coordinate) mavenCoordinate() string {
+	return c.identityKey() + ":" + c.Version
+}

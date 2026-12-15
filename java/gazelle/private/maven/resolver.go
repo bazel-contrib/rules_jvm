@@ -105,37 +105,45 @@ func NewResolver(opts ...ResolverOption) (Resolver, error) {
 	}
 
 	// Warn and return early if neither lock file nor index file is available
-	if lockFileErr != nil || c == nil {
-		if index == nil {
-			if lockFileErr != nil {
-				r.logger.Warn().Err(lockFileErr).Msg("not loading maven dependencies")
-			} else {
-				r.logger.Warn().Msg("no maven install file or index file configured")
-			}
-			return &r, nil
+	if (lockFileErr != nil || c == nil) && index == nil {
+		if lockFileErr != nil {
+			r.logger.Warn().Err(lockFileErr).Msg("not loading maven dependencies")
+		} else {
+			r.logger.Warn().Msg("no maven install file or index file configured")
 		}
-		// We have an index but no lock file - we can't proceed without the lock file
-		// since we need it for dependency coordinates
-		r.logger.Warn().Msg("index file available but lock file required for dependency coordinates")
 		return &r, nil
 	}
 
-	dependencies := c.ListDependencies()
+	if lockFileErr != nil && !os.IsNotExist(lockFileErr) {
+		r.logger.Warn().Err(lockFileErr).Msg("failed to load maven install file, using index file only")
+	}
 
-	r.logger.Debug().Int("count", len(dependencies)).Msg("Dependency count")
+	if c != nil {
+		dependencies := c.ListDependencies()
 
-	// Seed package and class data recorded directly in the lock file. This is the
-	// only source when no index file is present.
-	for _, depName := range dependencies {
-		coords, err := ParseCoordinate(c.GetDependencyCoordinates(depName))
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse coordinate %v: %w", coords, err)
+		r.logger.Debug().Int("count", len(dependencies)).Msg("Dependency count")
+
+		// Seed package and class data recorded directly in the lock file. This is the
+		// only source when no index file is present.
+		seededFromLockFile := false
+		for _, depName := range dependencies {
+			coordStr := c.GetDependencyCoordinates(depName)
+			coords, err := ParseCoordinate(coordStr)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse coordinate %q: %w", coordStr, err)
+			}
+			for _, pkg := range c.ListDependencyPackages(depName) {
+				r.data.Add(pkg, coords.ArtifactString())
+				seededFromLockFile = true
+			}
+			for _, class := range c.ListDependencyClasses(depName) {
+				r.classIndex[class] = coords.ArtifactString()
+				seededFromLockFile = true
+			}
 		}
-		for _, pkg := range c.ListDependencyPackages(depName) {
-			r.data.Add(pkg, coords.ArtifactString())
-		}
-		for _, class := range c.ListDependencyClasses(depName) {
-			r.classIndex[class] = coords.ArtifactString()
+
+		if index == nil && len(dependencies) > 0 && !seededFromLockFile {
+			r.logger.Warn().Msg("maven lock file contains no package information and no index file was found; configure index_file in rules_jvm_external and maven_index_file in gazelle")
 		}
 	}
 

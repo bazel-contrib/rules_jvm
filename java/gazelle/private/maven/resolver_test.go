@@ -1,7 +1,9 @@
 package maven
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
@@ -81,6 +83,68 @@ func TestResolverClassifier(t *testing.T) {
 	// source-level name through its indexed outer class instead.
 	assertResolvesClass(t, r, none, "com.example.fixtures.Widget.Nested",
 		"@maven//:com_example_lib")
+}
+
+func TestResolverV4WithIndex(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := zerolog.New(&logBuf).Level(zerolog.WarnLevel)
+
+	r, err := NewResolver(
+		WithInstallFile("testdata/v4_maven_install.json"),
+		WithIndexFile("testdata/classifier_maven_index.json"),
+		WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logBuf.Len() != 0 {
+		t.Errorf("unexpected warnings loading v4 lock file with index: %s", logBuf.String())
+	}
+
+	none := make(map[string]struct{})
+	assertResolves(t, r, none, "net.sf.json.jdk15", "@maven//:net_sf_json_lib_json_lib_jdk15")
+	assertResolves(t, r, none, "net.sf.json", "@maven//:net_sf_json_lib_json_lib")
+	assertResolvesClass(t, r, none, "com.example.fixtures.WidgetFixtures", "@maven//:com_example_lib_test_fixtures")
+	assertResolvesClass(t, r, none, "com.example.fixtures.Widget", "@maven//:com_example_lib")
+}
+
+func TestResolverV4WithoutIndex(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := zerolog.New(&logBuf).Level(zerolog.WarnLevel)
+
+	r, err := NewResolver(
+		WithInstallFile("testdata/v4_maven_install.json"),
+		WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logBuf.String(), "maven_index_file") {
+		t.Errorf("expected warning mentioning maven_index_file, got %q", logBuf.String())
+	}
+	if got, err := r.Resolve(types.NewPackageName("com.google.common.collect"), nil, "maven"); err == nil {
+		t.Errorf("expected error resolving without index, got %v", got)
+	}
+}
+
+func TestResolverIndexOnly(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := zerolog.New(&logBuf).Level(zerolog.WarnLevel)
+
+	r, err := NewResolver(
+		WithIndexFile("testdata/classifier_maven_index.json"),
+		WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logBuf.Len() != 0 {
+		t.Errorf("unexpected warnings loading index file alone: %s", logBuf.String())
+	}
+
+	none := make(map[string]struct{})
+	assertResolves(t, r, none, "net.sf.json.jdk15", "@maven//:net_sf_json_lib_json_lib_jdk15")
+	assertResolvesClass(t, r, none, "com.example.fixtures.WidgetFixtures", "@maven//:com_example_lib_test_fixtures")
 }
 
 func assertResolvesClass(t *testing.T, r Resolver, excludeArtifacts map[string]struct{}, className, wantLabelStr string) {
