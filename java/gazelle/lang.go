@@ -357,11 +357,7 @@ func (l *javaLang) AfterResolvingDeps(_ context.Context) {
 	}
 	for path, file := range l.Resolver.obsoleteBuildFiles {
 		if obsoleteBuildFileOnlyCommentsAndLoads(file) {
-			knownLoads := l.Loads()
-			if c := l.Resolver.obsoleteBuildConfigs[path]; c != nil {
-				knownLoads = loadsWithKindMap(knownLoads, c.KindMap)
-			}
-			merger.FixLoads(file, knownLoads)
+			merger.FixLoads(file, l.knownLoadsForConfig(l.Resolver.obsoleteBuildConfigs[path]))
 		}
 		if !obsoleteBuildFileIsEmpty(file) {
 			continue
@@ -373,6 +369,34 @@ func (l *javaLang) AfterResolvingDeps(_ context.Context) {
 			l.logger.Fatal().Err(err).Msg("could not delete obsolete build file")
 		}
 	}
+}
+
+func (l *javaLang) knownLoadsForConfig(c *config.Config) []rule.LoadInfo {
+	if c == nil {
+		return l.Loads()
+	}
+	return loadsWithKindMap(l.Loads(), c.KindMap)
+}
+
+func (l *javaLang) recordObsoleteBuildFile(file *rule.File, c *config.Config, empty []*rule.Rule) {
+	jr := l.Resolver
+	if jr.obsoleteBuildFiles == nil {
+		jr.obsoleteBuildFiles = make(map[string]*rule.File)
+	}
+	if jr.obsoleteBuildConfigs == nil {
+		jr.obsoleteBuildConfigs = make(map[string]*config.Config)
+	}
+	if jr.obsoleteBuildEmpty == nil {
+		jr.obsoleteBuildEmpty = make(map[string][]*rule.Rule)
+	}
+	jr.obsoleteBuildFiles[file.Path] = file
+	jr.obsoleteBuildConfigs[file.Path] = c
+	// Snapshot kind/name pairs before Gazelle mutates empty rule kinds in place.
+	cloned := make([]*rule.Rule, len(empty))
+	for i, r := range empty {
+		cloned[i] = rule.NewRule(r.Kind(), r.Name())
+	}
+	jr.obsoleteBuildEmpty[file.Path] = cloned
 }
 
 func obsoleteBuildFileOnlyCommentsAndLoads(file *rule.File) bool {

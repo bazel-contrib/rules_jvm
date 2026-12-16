@@ -69,6 +69,7 @@ type Resolver struct {
 	configs              map[string]*config.Config
 	obsoleteBuildFiles   map[string]*rule.File
 	obsoleteBuildConfigs map[string]*config.Config
+	obsoleteBuildEmpty   map[string][]*rule.Rule
 }
 
 // packageClassIndex maps class names to their providing labels for a single package.

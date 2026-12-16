@@ -93,3 +93,101 @@ func TestAggregateCleanupPreservesProtoAndRemovesJvmOnlyBuildsAcrossRuns(t *test
 		}
 	}
 }
+
+func gazelleBinary(t *testing.T) string {
+	t.Helper()
+	binary, err := runfiles.Rlocation(*gazelleBinaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abs, err := filepath.Abs(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
+func runGazelle(t *testing.T, binary, root string, run int) []byte {
+	t.Helper()
+	cmd := exec.Command(binary, "-repo_root="+root)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "BUILD_WORKSPACE_DIRECTORY="+root)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run %d: %v\n%s", run, err, output)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "a/BUILD.bazel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+type dependencyCleanupCase struct {
+	subBuild    string
+	wantSrc     string
+	wantDeleted bool
+}
+
+func verifyDependencyBearingCleanup(t *testing.T, binary string, tc dependencyCleanupCase) {
+	t.Helper()
+	inputs := []testtools.FileSpec{
+		{Path: "WORKSPACE", Content: fixtureContent(t, "WORKSPACE")},
+		{Path: "maven_install.json", Content: fixtureContent(t, "maven_install.json")},
+		{Path: "a/BUILD.bazel", Content: fixtureContent(t, "a/BUILD.in")},
+		{Path: "a/sub/BUILD.bazel", Content: tc.subBuild},
+		{Path: "a/sub/Shared.java", Content: fixtureContent(t, "a/sub/Shared.java")},
+	}
+	root, cleanup := testtools.CreateFiles(t, inputs)
+	defer cleanup()
+
+	firstRoot := runGazelle(t, binary, root, 1)
+	if !strings.Contains(string(firstRoot), tc.wantSrc) {
+		t.Fatalf("run 1: a/BUILD.bazel missing %s:\n%s", tc.wantSrc, firstRoot)
+	}
+	secondRoot := runGazelle(t, binary, root, 2)
+	if string(secondRoot) != string(firstRoot) {
+		t.Fatalf("run 2 changed a/BUILD.bazel:\nrun 1:\n%s\nrun 2:\n%s", firstRoot, secondRoot)
+	}
+	_, statErr := os.Stat(filepath.Join(root, "a/sub/BUILD.bazel"))
+	if tc.wantDeleted && !os.IsNotExist(statErr) {
+		t.Fatalf("obsolete child BUILD still exists, error %v", statErr)
+	}
+	if !tc.wantDeleted && statErr != nil {
+		t.Fatalf("expected child BUILD to survive, error %v", statErr)
+	}
+}
+
+func TestAggregateCleanupProjectsSourceLabelsForDependencyBearingBuilds(t *testing.T) {
+	binary := gazelleBinary(t)
+	t.Run("unkept deps deleted on first run", func(t *testing.T) {
+		verifyDependencyBearingCleanup(t, binary, dependencyCleanupCase{
+			subBuild: `load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "sub",
+    srcs = ["Shared.java"],
+    deps = ["//other"],
+    exports = ["//other"],
+)
+`,
+			wantSrc:     `srcs = ["sub/Shared.java"]`,
+			wantDeleted: true,
+		})
+	})
+	t.Run("kept dep preserves subpackage label", func(t *testing.T) {
+		verifyDependencyBearingCleanup(t, binary, dependencyCleanupCase{
+			subBuild: `load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "sub",
+    srcs = ["Shared.java"],
+    deps = [
+        "//other",  # keep
+    ],
+)
+`,
+			wantSrc:     `srcs = ["//a/sub:Shared.java"]`,
+			wantDeleted: false,
+		})
+	})
+}

@@ -251,3 +251,65 @@ func TestEveryJvmKindManagesDepsAndPlugins(t *testing.T) {
 		}
 	}
 }
+
+func TestObsoleteBuildFileWillBeEmptySimulatesPostResolveAndMappedLoads(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		content   string
+		kindMap   map[string]config.MappedKind
+		empty     []*rule.Rule
+		wantLabel string
+	}{
+		{
+			name: "post-resolve deps and exports deleted",
+			content: `load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "sub",
+    deps = ["//other"],
+    exports = ["//other"],
+)
+`,
+			empty:     []*rule.Rule{rule.NewRule("java_library", "sub")},
+			wantLabel: "sub/Shared.java",
+		},
+		{
+			name: "kept dep retains child package",
+			content: `load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "sub",
+    deps = [
+        "//other",  # keep
+    ],
+)
+`,
+			empty:     []*rule.Rule{rule.NewRule("java_library", "sub")},
+			wantLabel: "//a/sub:Shared.java",
+		},
+		{
+			name:    "unused mapped load removed",
+			content: "load(\"//:defs.bzl\", \"custom_java_library\")\n",
+			kindMap: map[string]config.MappedKind{
+				"java_library": {FromKind: "java_library", KindName: "custom_java_library", KindLoad: "//:defs.bzl"},
+			},
+			wantLabel: "sub/Shared.java",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lang := NewLanguage().(*javaLang)
+			file, err := rule.LoadData(filepath.Join(t.TempDir(), "BUILD.bazel"), "a/sub", []byte(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &config.Config{KindMap: tc.kindMap}
+			lang.buildFiles["a/sub"] = file
+			lang.recordObsoleteBuildFile(file, c, tc.empty)
+
+			got := lang.sourceFileLabel("a", "a/sub/Shared.java")
+			if got != tc.wantLabel {
+				t.Fatalf("sourceFileLabel() = %q, want %q", got, tc.wantLabel)
+			}
+		})
+	}
+}

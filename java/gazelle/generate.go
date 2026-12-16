@@ -224,15 +224,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 			if args.File != nil {
 				markStaleLibrariesForDeletion(args.File, &res, args.Config.RepoName, classifierFor(args.Config), nil)
 				// Retain bytes until provider validation and BUILD emission succeed.
-				jr := l.Resolver
-				if jr.obsoleteBuildFiles == nil {
-					jr.obsoleteBuildFiles = make(map[string]*rule.File)
-				}
-				if jr.obsoleteBuildConfigs == nil {
-					jr.obsoleteBuildConfigs = make(map[string]*config.Config)
-				}
-				jr.obsoleteBuildFiles[args.File.Path] = args.File
-				jr.obsoleteBuildConfigs[args.File.Path] = args.Config
+				l.recordObsoleteBuildFile(args.File, args.Config, res.Empty)
 			}
 			return res
 		}
@@ -1446,13 +1438,45 @@ type generateJavaLibraryArgs struct {
 }
 
 func (l *javaLang) obsoleteBuildFileWillBeEmpty(file *rule.File) bool {
-	// Gazelle removes unused managed loads only when it emits each BUILD file.
+	// Gazelle removes ResolveAttrs in PostResolve and unused managed loads when
+	// emitting each BUILD file; simulate both on a copy so parent source labels
+	// match final cleanup in AfterResolvingDeps.
 	preview, err := rule.LoadData(file.Path, file.Pkg, file.Format())
 	if err != nil {
 		return false
 	}
-	merger.FixLoads(preview, l.Loads())
+	c := l.Resolver.obsoleteBuildConfigs[file.Path]
+	if empty := l.Resolver.obsoleteBuildEmpty[file.Path]; len(empty) > 0 {
+		previewEmpty, kinds, aliasMap := l.previewEmptyMergeInputs(empty, c)
+		merger.MergeFile(preview, previewEmpty, nil, merger.PreResolve, kinds, aliasMap)
+		merger.MergeFile(preview, previewEmpty, nil, merger.PostResolve, kinds, aliasMap)
+	}
+	if obsoleteBuildFileOnlyCommentsAndLoads(preview) {
+		merger.FixLoads(preview, l.knownLoadsForConfig(c))
+	}
 	return obsoleteBuildFileIsEmpty(preview)
+}
+
+func (l *javaLang) previewEmptyMergeInputs(empty []*rule.Rule, c *config.Config) ([]*rule.Rule, map[string]rule.KindInfo, map[string]string) {
+	kinds := l.Kinds()
+	previewEmpty := make([]*rule.Rule, 0, len(empty))
+	var aliasMap map[string]string
+	var kindMap map[string]config.MappedKind
+	if c != nil {
+		aliasMap = c.AliasMap
+		kindMap = c.KindMap
+	}
+	for _, r := range empty {
+		kind := r.Kind()
+		if repl, ok := kindMap[kind]; ok && repl.KindName != "" {
+			if baseInfo, ok := kinds[kind]; ok {
+				kinds[repl.KindName] = baseInfo
+			}
+			kind = repl.KindName
+		}
+		previewEmpty = append(previewEmpty, rule.NewRule(kind, r.Name()))
+	}
+	return previewEmpty, kinds, aliasMap
 }
 
 func (l *javaLang) sourceFileLabel(pkg, src string) string {
