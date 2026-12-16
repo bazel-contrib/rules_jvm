@@ -900,3 +900,105 @@ func TestResolveMavenWholePackageClassPrefersKotlinReflectionFunction(t *testing
 		t.Fatalf("resolveMavenWholePackageClass() = %s, want %s", got, want)
 	}
 }
+
+func TestProcessorOverridesSelectPluginLabels(t *testing.T) {
+	for name, tc := range map[string]struct {
+		directives string
+		processor  string
+		want       string
+	}{
+		"class override selects native plugin": {
+			directives: "# gazelle:resolve java example.processor.ValueProcessor //processors:value_with_extensions",
+			want:       "//processors:value_with_extensions",
+		},
+		"class override takes precedence over package override": {
+			directives: `# gazelle:resolve java example.processor //processors:default
+# gazelle:resolve java example.processor.ValueProcessor //processors:value_with_extensions`,
+			want: "//processors:value_with_extensions",
+		},
+		"class override preserves generated plugin name": {
+			directives: "# gazelle:resolve java example.processor.ValueProcessor @maven//:processor__java_plugin__example_processor_ValueProcessor",
+			want:       "@maven//:processor__java_plugin__example_processor_ValueProcessor",
+		},
+		"package override retains generated plugin name": {
+			directives: "# gazelle:resolve java example.processor //processors:default",
+			want:       "//processors:default__java_plugin__example_processor_ValueProcessor",
+		},
+		"Maven fallback retains generated plugin name": {
+			want: "@maven//:processor__java_plugin__example_processor_ValueProcessor",
+		},
+		"nested processor ignores enclosing library override with Maven fallback": {
+			directives: "# gazelle:resolve java example.processor.ValueProcessor //libraries:value",
+			processor:  "ValueProcessor.Nested",
+			want:       "@maven//:processor__java_plugin__example_processor_ValueProcessor_Nested",
+		},
+		"nested processor ignores enclosing library override with package fallback": {
+			directives: `# gazelle:resolve java example.processor //processors:default
+# gazelle:resolve java example.processor.ValueProcessor //libraries:value`,
+			processor: "ValueProcessor.Nested",
+			want:      "//processors:default__java_plugin__example_processor_ValueProcessor_Nested",
+		},
+		"nested processor exact override takes precedence over enclosing library override": {
+			directives: `# gazelle:resolve java example.processor.ValueProcessor //libraries:value
+# gazelle:resolve java example.processor.ValueProcessor.Nested //processors:nested`,
+			processor: "ValueProcessor.Nested",
+			want:      "//processors:nested",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, langs, configurers := testConfig(t)
+			file, err := rule.LoadData("BUILD.bazel", "", []byte(tc.directives))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, configurer := range configurers {
+				configurer.Configure(c, "", file)
+			}
+			resolvers, extensions := InitTestResolversAndExtensions(langs)
+			index := resolve.NewRuleIndex(resolvers.Resolver, extensions...)
+			index.Finish()
+			lang := langs[1].(*javaLang)
+			lang.mavenResolver = prefixMavenResolver{
+				"example.processor": label.New("maven", "", "processor"),
+			}
+			if tc.processor == "" {
+				tc.processor = "ValueProcessor"
+			}
+			processor, err := types.ParseClassName("example.processor." + tc.processor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := types.ResolveInput{
+				PackageNames:         sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+				AnnotationProcessors: sorted_set.NewSortedSetFn([]types.ClassName{*processor}, types.ClassNameLess),
+			}
+			consumer := rule.NewRule("java_library", "consumer")
+			configs := c.Exts[languageName].(javaconfig.Configs)
+			lang.Resolver.(*Resolver).populatePluginsAttr(
+				c, index, input, configs[""], label.New("", "consumer", "consumer"), false, consumer,
+			)
+			if got := consumer.AttrStrings("plugins"); !reflect.DeepEqual(got, []string{tc.want}) {
+				t.Fatalf("plugins = %v, want [%s]", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetLabelAttrIncludingExistingValuesPreservesPlugins(t *testing.T) {
+	r := rule.NewRule("java_library", "app")
+	r.SetAttr("plugins", []string{"//processors:manual"})
+	labels := sorted_set.NewSortedSetFn(
+		[]label.Label{label.New("", "processors", "inferred")},
+		sorted_set.LabelLess,
+	)
+
+	setLabelAttrIncludingExistingValues(r, "plugins", labels)
+
+	want := []string{
+		"//processors:inferred",
+		"//processors:manual",
+	}
+	if got := r.AttrStrings("plugins"); !reflect.DeepEqual(got, want) {
+		t.Errorf("plugins mismatch:\n got: %v\nwant: %v", got, want)
+	}
+}

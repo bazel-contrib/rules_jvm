@@ -608,13 +608,18 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 func (jr *Resolver) populatePluginsAttr(c *config.Config, ix *resolve.RuleIndex, resolveInput types.ResolveInput, packageConfig *javaconfig.Config, from label.Label, isTestRule bool, r *rule.Rule) {
 	pluginLabels := sorted_set.NewSortedSetFn[label.Label]([]label.Label{}, labelLess)
 	for _, annotationProcessor := range resolveInput.AnnotationProcessors.SortedSlice() {
+		importSpec := resolve.ImportSpec{Lang: languageName, Imp: annotationProcessor.FullyQualifiedClassName()}
+		if dep, overridden := resolve.FindRuleWithOverride(c, importSpec, languageName); overridden {
+			pluginLabels.Add(simplifyLabel(c.RepoName, dep, from))
+			continue
+		}
 		dep := jr.resolveSinglePackage(c, packageConfig, annotationProcessor.PackageName(), ix, from, isTestRule, resolveInput.PackageNames, []string{annotationProcessor.BareOuterClassName()})
 		if dep == label.NoLabel {
 			continue
 		}
 
 		// Use the naming scheme for plugins as per https://github.com/bazelbuild/rules_jvm_external/pull/1102
-		// In the case of overrides (i.e. # gazelle:resolve targets) we require that they follow the same name-mangling scheme for the java_plugin target as rules_jvm_external uses.
+		// Package overrides name the base target; processor-class overrides above name the plugin.
 		// Ideally this would be a call to `java_plugin_artifact(dep.String(), annotationProcessor.FullyQualifiedClassName())` but we don't have function calls working in attributes.
 		dep.Name += "__java_plugin__" + strings.NewReplacer(".", "_", "$", "_").Replace(annotationProcessor.FullyQualifiedClassName())
 

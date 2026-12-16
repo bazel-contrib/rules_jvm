@@ -161,7 +161,7 @@ The following directives specific to the Java extension are recognized:
 | **Directive**                                     | **Default value**                        |
 |---------------------------------------------------|------------------------------------------|
 | java_annotation_processor_plugin                  | none                                     |
-| Tells the code generator about specific java_plugin targets needed to process specific annotations. |
+| Maps an annotation class to its processor class: `# gazelle:java_annotation_processor_plugin com.example.Annotation com.example.Processor`. Annotations on Java and Kotlin sources are both considered, so a Kotlin KSP processor can be selected this way. A processor-class `# gazelle:resolve java com.example.Processor //tools:plugin` selects that plugin label directly and takes precedence over package resolution. Without a class override, package resolution supplies a base target and Gazelle appends the rules_jvm_external plugin suffix. |
 | java_annotation_processor_extra_imports           | none                                     |
 | Tells the code generator about extra imports to add when specific annotations are detected. Useful when annotation processors generate code that imports classes not present in the source. Format: `# gazelle:java_annotation_processor_extra_imports com.example.Annotation com.example.ExtraImport` |
 | java_exclude_artifact                             | none                                     |
