@@ -24,9 +24,9 @@ gazelle_embedded_javaparser(
 )
 
 go_test(
-    name = "aggregate_cleanup_repeated_test",
+    # Keep the target name short for Windows MAX_PATH limits on runfiles .exe paths.
+    name = "cleanup_test",
     size = "medium",
-    timeout = "short",
     srcs = ["cleanup_generation_test.go"],
     args = ["-gazelle_binary_path=$(rlocationpath :gazelle)"],
     data = [":gazelle"] + glob(["aggregate_proto_cleanup/**"]),

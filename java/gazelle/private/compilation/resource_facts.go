@@ -69,11 +69,8 @@ func HasOwnedResourceFiles(repoRoot, directory string) (bool, error) {
 }
 
 func hasOwnedResourceFiles(fullDir string, isRoot bool) (bool, error) {
-	entries, err := os.ReadDir(fullDir)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
+	entries, exists, err := readResourceDir(fullDir)
+	if err != nil || !exists {
 		return false, err
 	}
 
@@ -152,11 +149,8 @@ func DiscoverResourceFactsFromEntries(repoRoot, directory string, sourceSet Sour
 }
 
 func collectOwnedResourceFiles(fullDir, relDir string, isRoot bool) ([]string, bool, error) {
-	entries, err := os.ReadDir(fullDir)
-	if os.IsNotExist(err) {
-		return nil, false, nil
-	}
-	if err != nil {
+	entries, exists, err := readResourceDir(fullDir)
+	if err != nil || !exists {
 		return nil, false, err
 	}
 
@@ -191,6 +185,30 @@ func collectOwnedResourceFiles(fullDir, relDir string, isRoot bool) ([]string, b
 		}
 	}
 	return files, true, nil
+}
+
+func readResourceDir(fullDir string) ([]os.DirEntry, bool, error) {
+	entries, err := os.ReadDir(fullDir)
+	if err == nil {
+		return entries, true, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, false, err
+	}
+	// On Windows, os.ReadDir on a regular file returns ERROR_PATH_NOT_FOUND,
+	// which os.IsNotExist treats as a missing path. Verify with os.Stat so
+	// non-directory paths still surface as read errors.
+	info, statErr := os.Stat(fullDir)
+	if os.IsNotExist(statErr) {
+		return nil, false, nil
+	}
+	if statErr != nil {
+		return nil, false, statErr
+	}
+	if !info.IsDir() {
+		return nil, false, fmt.Errorf("compilation: %s is not a directory", fullDir)
+	}
+	return nil, false, err
 }
 
 func isBuildFile(name string) bool {

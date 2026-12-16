@@ -127,6 +127,9 @@ func TestDiscoverResourceFactsHandlesEmptyMissingAndUnreadableDirectories(t *tes
 	if _, owned, err := DiscoverResourceFacts(repoRoot, "not-a-directory", Production); err == nil || owned {
 		t.Errorf("file path = (%v, %v), want read error", owned, err)
 	}
+	if owned, err := HasOwnedResourceFiles(repoRoot, "not-a-directory"); err == nil || owned {
+		t.Errorf("HasOwnedResourceFiles(file path) = (%v, %v), want read error", owned, err)
+	}
 }
 
 func TestDiscoverResourceFactsFromEntriesRespectsSeededEntries(t *testing.T) {
