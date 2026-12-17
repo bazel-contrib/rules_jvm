@@ -4,9 +4,20 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/bazelbuild/bazel-gazelle/resolve"
 )
+
+type providerPreflightTarget struct {
+	from             label.Label
+	record           providerRule
+	pc               *javaconfig.Config
+	testonly         bool
+	hasKotlinSources bool
+}
 
 // Validate ownership before any JVM resolution mutates merged rules.
 func (jr *Resolver) preflightProviders(ix *resolve.RuleIndex) {
@@ -29,39 +40,60 @@ func (jr *Resolver) preflightProviders(ix *resolve.RuleIndex) {
 	slices.SortFunc(labels, func(a, b label.Label) int { return strings.Compare(a.String(), b.String()) })
 	failed := false
 	for _, from := range labels {
-		record := jr.providerRules[from]
-		if record.imports == nil {
-			continue
-		}
-		pc := configFor(record.config, from.Pkg)
-		pc = jr.configWithoutProviderArtifact(pc, from)
-		testonly := ruleIsTestOnly(record.rule) || isTestRuleKind(record.config, pc, record.rule.Kind())
-		hasKotlinSources := ruleHasKotlinSources(record.rule)
-		for _, attr := range []string{"deps", "exports"} {
-			classes := record.imports.ImportedClasses
-			if attr == "exports" {
-				classes = record.imports.ExportedClassNames
-			}
-			preferences := record.preferences[attr]
-			for _, class := range classes.SortedSlice() {
-				if jr.implicitProviderClass(hasKotlinSources, from, attr, class) {
-					continue
-				}
-				if _, found := findClassRuleWithOverride(record.config, class); found {
-					continue
-				}
-				if _, found := resolve.FindRuleWithOverride(record.config, resolve.ImportSpec{Lang: languageName, Imp: class.PackageName().Name}, languageName); found {
-					continue
-				}
-				isOwnPackage := record.imports.PackageNames != nil && record.imports.PackageNames.Contains(class.PackageName())
-				if _, err := jr.selectProviderImport(record.config, pc, class, ix, from, testonly, isOwnPackage, preferences); err != nil {
-					jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("ambiguous JVM import")
-					failed = true
-				}
-			}
+		if !jr.preflightProvider(ix, from, jr.providerRules[from]) {
+			failed = true
 		}
 	}
 	if failed {
 		jr.lang.fatalMsg("JVM provider preflight failed")
 	}
+}
+
+func (jr *Resolver) preflightProvider(ix *resolve.RuleIndex, from label.Label, record providerRule) bool {
+	if record.imports == nil {
+		return true
+	}
+	pc := jr.configWithoutProviderArtifact(configFor(record.config, from.Pkg), from)
+	target := providerPreflightTarget{
+		from:             from,
+		record:           record,
+		pc:               pc,
+		testonly:         ruleIsTestOnly(record.rule) || isTestRuleKind(record.config, pc, record.rule.Kind()),
+		hasKotlinSources: ruleHasKotlinSources(record.rule),
+	}
+	depsOK := target.preflightAttr(jr, ix, "deps", record.imports.ImportedClasses)
+	exportsOK := target.preflightAttr(jr, ix, "exports", record.imports.ExportedClassNames)
+	return depsOK && exportsOK
+}
+
+func (t providerPreflightTarget) preflightAttr(
+	jr *Resolver,
+	ix *resolve.RuleIndex,
+	attr string,
+	classes *sorted_set.SortedSet[types.ClassName],
+) bool {
+	preferences := t.record.preferences[attr]
+	ok := true
+	for _, class := range classes.SortedSlice() {
+		if t.skipClass(jr, attr, class) {
+			continue
+		}
+		isOwnPackage := t.record.imports.PackageNames != nil && t.record.imports.PackageNames.Contains(class.PackageName())
+		if _, err := jr.selectProviderImport(t.record.config, t.pc, class, ix, t.from, t.testonly, isOwnPackage, preferences); err != nil {
+			jr.lang.logger.Error().Err(err).Stringer("from", t.from).Msg("ambiguous JVM import")
+			ok = false
+		}
+	}
+	return ok
+}
+
+func (t providerPreflightTarget) skipClass(jr *Resolver, attr string, class types.ClassName) bool {
+	if jr.implicitProviderClass(t.hasKotlinSources, t.from, attr, class) {
+		return true
+	}
+	if _, found := findClassRuleWithOverride(t.record.config, class); found {
+		return true
+	}
+	_, found := resolve.FindRuleWithOverride(t.record.config, resolve.ImportSpec{Lang: languageName, Imp: class.PackageName().Name}, languageName)
+	return found
 }
