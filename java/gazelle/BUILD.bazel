@@ -109,6 +109,24 @@ go_test(
 )
 
 go_test(
+    name = "provider_preflight_test",
+    size = "small",
+    srcs = ["provider_preflight_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/maven",
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+        "@com_github_rs_zerolog//:zerolog",
+        "@gazelle//config",
+        "@gazelle//label",
+        "@gazelle//resolve",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
     name = "provider_selection_test",
     size = "small",
     srcs = ["provider_selection_test.go"],
@@ -165,6 +183,7 @@ go_test(
         "maven_prefix_fallback_test.go",
         "outer_class_override_test.go",
         "provider_facts_test.go",
+        "provider_preflight_test.go",
         "provider_selection_test.go",
         "resolve_directives_test.go",
         "resolve_split_test.go",

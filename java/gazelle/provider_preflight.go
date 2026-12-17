@@ -5,8 +5,10 @@ import (
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
+	"github.com/bazelbuild/bazel-gazelle/config"
 	"github.com/bazelbuild/bazel-gazelle/label"
 	"github.com/bazelbuild/bazel-gazelle/resolve"
 )
@@ -20,19 +22,19 @@ type providerPreflightTarget struct {
 }
 
 // Validate ownership before any JVM resolution mutates merged rules.
-func (jr *Resolver) preflightProviders(ix *resolve.RuleIndex) {
+func (jr *Resolver) preflightProviders(c *config.Config, ix *resolve.RuleIndex) {
 	if jr.preflightDone {
 		return
 	}
+	jr.ensureProviders(c)
+	jr.preflightDone = true
 	if jr.providersFailed {
-		jr.preflightDone = true
 		jr.lang.fatalMsg("JVM provider preflight failed")
 		return
 	}
 	if jr.components == nil {
 		return
 	}
-	jr.preflightDone = true
 	var labels []label.Label
 	for lbl := range jr.providerRules {
 		labels = append(labels, lbl)
@@ -53,12 +55,19 @@ func (jr *Resolver) preflightProvider(ix *resolve.RuleIndex, from label.Label, r
 	if record.imports == nil {
 		return true
 	}
-	pc := jr.configWithoutProviderArtifact(configFor(record.config, from.Pkg), from)
+	pc, testonly := jr.effectiveTargetConfig(record.config, ix, resolveTarget{
+		rule:    record.rule,
+		imports: *record.imports,
+		from:    from,
+	})
+	if pc == nil {
+		return true
+	}
 	target := providerPreflightTarget{
 		from:             from,
 		record:           record,
 		pc:               pc,
-		testonly:         ruleIsTestOnly(record.rule) || isTestRuleKind(record.config, pc, record.rule.Kind()),
+		testonly:         testonly,
 		hasKotlinSources: ruleHasKotlinSources(record.rule),
 	}
 	depsOK := target.preflightAttr(jr, ix, "deps", record.imports.ImportedClasses)
@@ -94,6 +103,9 @@ func (t providerPreflightTarget) skipClass(jr *Resolver, attr string, class type
 	if _, found := findClassRuleWithOverride(t.record.config, class); found {
 		return true
 	}
-	_, found := resolve.FindRuleWithOverride(t.record.config, resolve.ImportSpec{Lang: languageName, Imp: class.PackageName().Name}, languageName)
-	return found
+	pkg := class.PackageName()
+	if _, found := resolve.FindRuleWithOverride(t.record.config, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+		return true
+	}
+	return java.IsStdlib(pkg)
 }
