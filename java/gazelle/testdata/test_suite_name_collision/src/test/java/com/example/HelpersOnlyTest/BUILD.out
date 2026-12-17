@@ -1,0 +1,16 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "HelpersOnlyTest",
+    testonly = True,
+    srcs = ["SuiteHelper.java"],
+    visibility = ["//:__subpackages__"],
+)
+
+alias(
+    name = "HelpersOnlyTest-test-lib",
+    testonly = True,
+    actual = ":HelpersOnlyTest",
+    deprecation = "This test helper alias is deprecated; use :HelpersOnlyTest instead.",
+    visibility = ["//:__subpackages__"],
+)

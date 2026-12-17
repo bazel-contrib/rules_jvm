@@ -10,6 +10,7 @@ pkg_files(
         "app.properties",
     ],
     strip_prefix = "",
+    visibility = ["//:__subpackages__"],
 )
 
 java_library(

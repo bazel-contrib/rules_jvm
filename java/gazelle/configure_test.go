@@ -51,3 +51,24 @@ func TestConfigureWarnsOnDuplicateResolveDirectives(t *testing.T) {
 	require.Contains(t, logs.String(), "@maven//:one")
 	require.Contains(t, logs.String(), "@maven//:two")
 }
+
+func TestSourceSetDetectionIncludesKotlin(t *testing.T) {
+	for _, directory := range []string{"java", "kotlin", "resources"} {
+		for _, sourceSet := range []string{"main", "test", "sample"} {
+			t.Run(sourceSet+"/"+directory, func(t *testing.T) {
+				c, langs, configurers := testConfig(t, "-repo_root="+t.TempDir(), "-java-batch-size=0")
+				root := "service/src/" + sourceSet
+				rel := root + "/" + directory + "/com/example"
+				for _, pkg := range []string{"", "service", "service/src", root, root + "/" + directory, root + "/" + directory + "/com", rel} {
+					for _, configurer := range configurers {
+						configurer.Configure(c, pkg, nil)
+					}
+				}
+				t.Cleanup(langs[1].(*javaLang).parser.ServerManager().Shutdown)
+				cfg := c.Exts[languageName].(javaconfig.Configs)[rel]
+				require.Equal(t, root, cfg.SourcesetRoot())
+				require.Equal(t, root+"/resources", cfg.StripResourcesPrefix())
+			})
+		}
+	}
+}

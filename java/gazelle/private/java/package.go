@@ -17,6 +17,16 @@ type Package struct {
 	WildcardImports                        *sorted_set.SortedSet[string]
 	Mains                                  *sorted_set.SortedSet[types.ClassName]
 
+	AmbiguousInternalClasses *sorted_set.SortedSet[types.ClassName]
+	HasInternalDeclarations  bool
+
+	// Known publication boundary for internal access. Empty means unknown.
+	InternalAccessBoundary string
+
+	// Compiler directories this package may access through directional Kotlin friendship.
+	// Unlike ordinary internal access, these references do not require one compilation.
+	InternalAccessFriends map[string]bool
+
 	// Especially useful for module mode
 	Files       *sorted_set.SortedSet[string]
 	TestPackage bool

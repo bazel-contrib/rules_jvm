@@ -616,6 +616,9 @@ func TestMixedPackagePrefetchPreservesWildcardMetadata(t *testing.T) {
 			if got := pkg.WildcardImports.SortedSlice(); !reflect.DeepEqual(got, want) {
 				t.Errorf("wildcard imports = %v, want %v", got, want)
 			}
+			if _, err := SourceFactsFromPackage("src", "main", pkg); err != nil {
+				t.Errorf("source facts rejected mixed parser metadata: %v", err)
+			}
 		})
 	}
 }

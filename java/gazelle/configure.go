@@ -53,7 +53,7 @@ func (jc *Configurer) RegisterFlags(fs *flag.FlagSet, cmd string, c *config.Conf
 }
 
 func (jc *Configurer) CheckFlags(fs *flag.FlagSet, c *config.Config) error {
-	installJavaExportResolver(c, jc.lang.Resolver.(*Resolver))
+	installJavaExportResolver(c, jc.lang.Resolver)
 	if jc.javaCacheSize < 0 {
 		return fmt.Errorf("java-parser-cache-size must not be negative")
 	}
@@ -165,6 +165,9 @@ func (jc *Configurer) initRootConfig(c *config.Config) javaconfig.Configs {
 const binaryConfigError string = "invalid value for directive %q: %s: possible values are true/false"
 
 func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
+	if err := classifierFor(c).validate(); err != nil {
+		jc.lang.logger.Fatal().Err(err).Msg("invalid JVM rule kind configuration")
+	}
 	cfgs := jc.initRootConfig(c)
 	cfg, exists := cfgs[rel]
 	if !exists {
@@ -181,8 +184,8 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 			dir := path.Base(currentPath)
 			parent := path.Dir(currentPath)
 
-			// Check for Maven-style sourceset pattern: src/main/java or src/test/java
-			if dir == "java" && parent != "" && parent != "." {
+			// Java and Kotlin sources share the same sourceset resource directory.
+			if (dir == "java" || dir == "kotlin") && parent != "" && parent != "." {
 				grandparent := path.Dir(parent)
 				parentBase := path.Base(parent)
 				if grandparent != "" && path.Base(grandparent) == "src" {
@@ -375,14 +378,24 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 		}
 	}
 
+	if f != nil {
+		for _, r := range f.Rules {
+			if classifierFor(c).hasRole(r.Kind(), roleExport) {
+				// Manual publications also delimit compilations in aggregate modes.
+				_ = cfg.SetModuleGranularity(cfg.ModuleGranularity())
+				break
+			}
+		}
+	}
+
 	if jc.lang.parser == nil {
 		runner, err := javaparser.NewRunner(jc.lang.logger, c.RepoRoot, jc.lang.javaLogLevel, jc.javaParserWorkers)
 		if err != nil {
 			jc.lang.logger.Fatal().Err(err).Msg("could not start javaparser")
 		}
+		jc.lang.parser = runner
 		runner.EnableCache(c.RepoRoot, jc.javaCacheDir, int64(jc.javaCacheSize)<<20)
 		runner.StartPrefetch(c, jc.javaSourceRoots, jc.javaBatchSize)
-		jc.lang.parser = runner
 	}
 
 	if jc.lang.mavenResolver == nil {

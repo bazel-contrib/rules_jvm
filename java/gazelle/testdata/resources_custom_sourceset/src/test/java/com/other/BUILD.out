@@ -1,7 +1,11 @@
-load("@contrib_rules_jvm//java:defs.bzl", "java_test_suite")
+load("@example//jvm:custom_test_suite.bzl", "custom_test_suite")
 
-java_test_suite(
+custom_test_suite(
     name = "other",
     srcs = ["AppTest.java"],
+    test_suffixes = [
+        "Test.java",
+        "Test.kt",
+    ],
     runtime_deps = ["//src/test/resources:resources_lib"],
 )

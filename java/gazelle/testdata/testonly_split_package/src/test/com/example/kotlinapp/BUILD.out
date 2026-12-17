@@ -1,11 +1,21 @@
-load("@contrib_rules_jvm//java:defs.bzl", "java_test_suite")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
 
-java_test_suite(
+kt_jvm_library(
     name = "kotlinapp",
+    testonly = True,
     srcs = ["KotlinAppTest.kt"],
+    visibility = ["//:__subpackages__"],
     deps = [
         "//src/main/com/example/lib",
         "//src/test/com/example/lib:lib-test-lib",
         "@maven//:junit_junit",
     ],
+)
+
+alias(
+    name = "kotlinapp-test-lib",
+    testonly = True,
+    actual = ":kotlinapp",
+    deprecation = "This test helper alias is deprecated; use :kotlinapp instead.",
+    visibility = ["//:__subpackages__"],
 )

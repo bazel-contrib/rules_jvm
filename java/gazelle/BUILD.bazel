@@ -10,9 +10,11 @@ load("//java/private:artifact.bzl", "artifact")
 go_library(
     name = "gazelle",
     srcs = [
+        "compilation_plan.go",
         "configure.go",
         "constants.go",
         "generate.go",
+        "kind_classifier.go",
         "lang.go",
         "resolve.go",
         "resolve_associates.go",
@@ -22,13 +24,14 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
         "//java/gazelle/private/java",
         "//java/gazelle/private/java_export_index",
         "//java/gazelle/private/javaparser",
         "//java/gazelle/private/kotlin",
         "//java/gazelle/private/logconfig",
         "//java/gazelle/private/maven",
-        "//java/gazelle/private/scc",
+        "//java/gazelle/private/proto",
         "//java/gazelle/private/sorted_multiset",
         "//java/gazelle/private/sorted_set",
         "//java/gazelle/private/types",
@@ -39,6 +42,7 @@ go_library(
         "@gazelle//label",
         "@gazelle//language",
         "@gazelle//language/proto",
+        "@gazelle//merger",
         "@gazelle//repo",
         "@gazelle//resolve",
         "@gazelle//rule",
@@ -58,10 +62,39 @@ go_test(
 )
 
 go_test(
+    name = "source_set_resources_test",
+    size = "small",
+    srcs = ["source_set_resources_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
+        "@com_github_bazelbuild_buildtools//build",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
+    name = "source_classification_test",
+    size = "small",
+    srcs = ["source_classification_test.go"],
+    embed = [":gazelle"],
+    deps = [
+        "@com_github_bazelbuild_buildtools//build",
+        "@gazelle//rule",
+    ],
+)
+
+go_test(
     name = "lang_test",
     size = "small",
     srcs = ["lang_test.go"],
     embed = [":gazelle"],
+    deps = [
+        "//java/gazelle/javaconfig",
+        "@gazelle//config",
+        "@gazelle//rule",
+    ],
 )
 
 go_test(
@@ -85,7 +118,6 @@ go_test(
 go_test(
     name = "gazelle_test",
     size = "medium",
-    timeout = "short",
     srcs = [
         "configure_batch_test.go",
         "configure_test.go",
@@ -97,10 +129,14 @@ go_test(
         "resolve_directives_test.go",
         "resolve_split_test.go",
         "resolve_test.go",
+        "source_classification_test.go",
+        "source_set_resources_test.go",
     ],
     embed = [":gazelle"],
     deps = [
         "//java/gazelle/javaconfig",
+        "//java/gazelle/private/compilation",
+        "//java/gazelle/private/java",
         "//java/gazelle/private/javaparser",
         "//java/gazelle/private/maven",
         "//java/gazelle/private/sorted_set",
@@ -114,6 +150,7 @@ go_test(
         "@gazelle//label",
         "@gazelle//language",
         "@gazelle//language/proto",
+        "@gazelle//merger",
         "@gazelle//pathtools",
         "@gazelle//repo",
         "@gazelle//resolve",

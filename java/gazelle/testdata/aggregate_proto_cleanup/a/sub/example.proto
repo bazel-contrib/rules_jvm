@@ -1,0 +1,4 @@
+syntax = "proto3";
+package example;
+option java_package = "example";
+message Example {}

@@ -4,16 +4,31 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "proto",
-    srcs = ["package.go"],
+    srcs = [
+        "java_layout.go",
+        "package.go",
+    ],
     importpath = "github.com/bazel-contrib/rules_jvm/java/gazelle/private/proto",
     visibility = ["//java/gazelle:__subpackages__"],
+    deps = [
+        "//java/gazelle/private/sorted_set",
+        "//java/gazelle/private/types",
+        "@gazelle//language/proto",
+    ],
 )
 
 go_test(
     name = "proto_test",
     size = "small",
-    srcs = ["package_test.go"],
+    srcs = [
+        "java_layout_test.go",
+        "package_test.go",
+    ],
     data = glob(["testdata/**"]),
     embed = [":proto"],
-    deps = ["@com_github_google_go_cmp//cmp"],
+    deps = [
+        "//java/gazelle/private/types",
+        "@com_github_google_go_cmp//cmp",
+        "@gazelle//language/proto",
+    ],
 )
