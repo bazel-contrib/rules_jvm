@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "candidates",
+    srcs = ["selection.go"],
+    importpath = "github.com/bazel-contrib/rules_jvm/java/gazelle/private/candidates",
+    visibility = ["//java/gazelle:__subpackages__"],
+    deps = [
+        "@gazelle//label",
+        "@gazelle//resolve",
+    ],
+)
+
+go_test(
+    name = "candidates_test",
+    size = "small",
+    srcs = ["selection_test.go"],
+    embed = [":candidates"],
+    deps = [
+        "@gazelle//label",
+        "@gazelle//resolve",
+    ],
+)

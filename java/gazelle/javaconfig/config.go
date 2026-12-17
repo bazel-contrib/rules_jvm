@@ -2,6 +2,7 @@ package javaconfig
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -391,6 +392,21 @@ func (c *Config) GetCustomJavaTestFileSuffixes() []string {
 
 func (c Config) ExcludedArtifacts() map[string]struct{} {
 	return c.excludedArtifacts
+}
+
+// WithExcludedArtifacts returns a same-package config with additional exclusions.
+// All other config is shared for read-only use during resolution.
+func (c *Config) WithExcludedArtifacts(labels []string) *Config {
+	if len(labels) == 0 {
+		return c
+	}
+	result := *c
+	result.excludedArtifacts = make(map[string]struct{}, len(c.excludedArtifacts)+len(labels))
+	maps.Copy(result.excludedArtifacts, c.excludedArtifacts)
+	for _, label := range labels {
+		result.excludedArtifacts[label] = struct{}{}
+	}
+	return &result
 }
 
 func (c *Config) AddExcludedArtifact(s string) error {

@@ -54,6 +54,7 @@ func (jc *Configurer) RegisterFlags(fs *flag.FlagSet, cmd string, c *config.Conf
 
 func (jc *Configurer) CheckFlags(fs *flag.FlagSet, c *config.Config) error {
 	installJavaExportResolver(c, jc.lang.Resolver)
+	RegisterManagedLoads(c, jc.lang.Loads())
 	if jc.javaCacheSize < 0 {
 		return fmt.Errorf("java-parser-cache-size must not be negative")
 	}

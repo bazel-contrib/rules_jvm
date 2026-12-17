@@ -7,12 +7,10 @@ import (
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java_export_index"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/logconfig"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_multiset"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
 	"github.com/bazelbuild/bazel-gazelle/language"
 	"github.com/bazelbuild/bazel-gazelle/merger"
@@ -38,14 +36,6 @@ type javaLang struct {
 	// BUILD files retain package boundaries even when their JVM libraries move.
 	buildFiles map[string]*rule.File
 
-	// javaExportIndex holds information about java_export targets and which symbols they make available.
-	javaExportIndex *java_export_index.JavaExportIndex
-
-	// classExportCache maps rule labels to their exported classes and testonly status.
-	// Used for class-level resolution when package resolution is ambiguous.
-	// Key is the stringified label (e.g., "//pkg:name").
-	classExportCache map[string]classExportInfo
-
 	// kotlinLibraries holds the stringified label ("//pkg:name") of every generated
 	// kt_jvm_library. The resolver reads it to move a target's same-module deps into
 	// `associates` (Kotlin friends), so module-wide `internal` survives the fine-grained split.
@@ -59,12 +49,6 @@ type javaLang struct {
 
 	// fatalHook overrides fatal exit in tests without relying on zerolog globals.
 	fatalHook func()
-}
-
-// classExportInfo holds the exported classes and testonly status for a rule.
-type classExportInfo struct {
-	classes  []types.ClassName
-	testonly bool
 }
 
 func (l *javaLang) fatalMsg(msg string) {
@@ -99,13 +83,11 @@ func NewLanguage() language.Language {
 	logger.Debug().Msg("creating java language")
 
 	l := javaLang{
-		logger:           logger,
-		javaLogLevel:     javaLevel,
-		sourceFacts:      make(map[string]compilation.SourceFacts),
-		buildFiles:       make(map[string]*rule.File),
-		javaExportIndex:  java_export_index.NewJavaExportIndex(languageName, logger),
-		classExportCache: make(map[string]classExportInfo),
-		kotlinLibraries:  make(map[string]bool),
+		logger:          logger,
+		javaLogLevel:    javaLevel,
+		sourceFacts:     make(map[string]compilation.SourceFacts),
+		buildFiles:      make(map[string]*rule.File),
+		kotlinLibraries: make(map[string]bool),
 	}
 
 	l.logger = l.logger.Hook(shutdownServerOnFatalLogHook{
@@ -288,56 +270,7 @@ func (l *javaLang) Loads() []rule.LoadInfo {
 	return loads
 }
 
-func (l *javaLang) Fix(c *config.Config, f *rule.File) {
-	// We can't put this code in `GenerateRule`, because it doesn't parse the BUILD file at that point,
-	// so we can't identify the `java_export`s already in the file.
-	// And we can't do it at `Imports()` time, because we need to hook into `DoneGeneratingRules`
-	// to know when to populate l.javaExportIndex.
-	packageConfig := c.Exts[languageName].(javaconfig.Configs)[f.Pkg]
-	if packageConfig != nil && packageConfig.ResolveToJavaExports() {
-		for _, r := range f.Rules {
-			if isJavaExportBoundary(c, r) {
-				l.javaExportIndex.RecordJavaExport(r, f)
-			}
-		}
-	}
-}
-
-func isJavaExportBoundary(c *config.Config, r *rule.Rule) bool {
-	if isKindOrMappedKind(c, r.Kind(), "java_export") {
-		return true
-	}
-	return hasNoSources(r) && isKindOrMappedKind(c, r.Kind(), "kt_jvm_export")
-}
-
-func hasNoSources(r *rule.Rule) bool {
-	srcs := r.Attr("srcs")
-	if srcs == nil {
-		return true
-	}
-	list, ok := srcs.(*bzl.ListExpr)
-	return ok && len(list.List) == 0
-}
-
-func isKindOrMappedKind(c *config.Config, kind, baseKind string) bool {
-	mappedBaseKind := mappedKind(c, baseKind)
-	return mappedBaseKind != "" && mappedKind(c, kind) == mappedBaseKind
-}
-
-func mappedKind(c *config.Config, kind string) string {
-	seen := map[string]bool{kind: true}
-	for {
-		replacement, ok := c.KindMap[kind]
-		if !ok || replacement.KindName == kind {
-			return kind
-		}
-		if seen[replacement.KindName] {
-			return ""
-		}
-		kind = replacement.KindName
-		seen[kind] = true
-	}
-}
+func (l *javaLang) Fix(c *config.Config, f *rule.File) {}
 
 func (l *javaLang) DoneGeneratingRules() {
 	if l.parser != nil {
@@ -345,7 +278,6 @@ func (l *javaLang) DoneGeneratingRules() {
 		l.parser.FlushCache()
 		l.parser.ServerManager().Shutdown()
 	}
-	l.javaExportIndex.FinalizeIndex()
 	if l.hasHadErrors {
 		l.logger.Fatal().Msg("the java extension encountered errors that will create invalid build files")
 	}
