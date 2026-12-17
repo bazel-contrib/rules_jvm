@@ -1,0 +1,19 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_test_suite")
+
+java_test_suite(
+    name = "helpers",
+    srcs = ["Helper.java", "Gone.java"],
+    runner = "junit5",
+    runtime_deps = ["@maven//:org_slf4j_slf4j_api"],
+    visibility = ["//visibility:public"],
+)
+
+java_binary(
+    name = "Helper",
+    main_class = "com.example.helpers.Helper",
+    runtime_deps = [
+        ":helpers-test-lib",
+        "@maven//:org_slf4j_slf4j_api",
+    ],
+    testonly = True,
+)

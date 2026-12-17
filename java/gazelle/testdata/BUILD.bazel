@@ -58,6 +58,7 @@ SKIPPED_ON_WINDOWS = [
     "lib_with_runtime_deps_and_map_kind",
     "maven_with_collision_and_resolve",
     "module_granularity_with_sources",
+    "test_helpers_only_existing_suite",
 ]
 
 # A directory is a test case if it contains a MODULE.bazel or a WORKSPACE file.
