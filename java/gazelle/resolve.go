@@ -91,6 +91,9 @@ func ResolveToJavaExport(c *config.Config, candidates []resolve.FindResult, from
 		return candidates
 	}
 	service.resolver.ensureProviders(c)
+	if service.resolver.providersFailed {
+		service.resolver.lang.fatalMsg("JVM provider preflight failed")
+	}
 	return service.resolver.tryResolvingToJavaExport(candidates, c.RepoName, from)
 }
 
@@ -102,6 +105,7 @@ type Resolver struct {
 	obsoleteBuildFiles           map[string]*rule.File
 	obsoleteBuildConfigs         map[string]*config.Config
 	obsoleteBuildEmpty           map[string][]*rule.Rule
+	preflightDone                bool
 	components                   *component.Index
 	providerRules                map[label.Label]providerRule
 	forwardedAPIs                map[label.Label]label.Label
@@ -247,18 +251,17 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 		return
 	}
 	jr.ensureProviders(c)
+	jr.preflightProviders(c, ix)
 	resolveInput := imports.(types.ResolveInput)
 
-	packageConfig := configFor(c, from.Pkg)
+	packageConfig, isTestRule := jr.effectiveTargetConfig(c, ix, resolveTarget{
+		rule:    r,
+		imports: resolveInput,
+		from:    from,
+	})
 	if packageConfig == nil {
 		jr.lang.logger.Fatal().Msg("failed retrieving package config")
 	}
-	isTestRule := isTestRuleKind(c, packageConfig, r.Kind())
-	if ruleIsTestOnly(r) {
-		isTestRule = true
-	}
-	packageConfig = jr.configWithoutPublishedArtifact(packageConfig, from)
-	packageConfig = jr.configWithoutFriendArtifacts(c, packageConfig, ix, r, resolveInput, isTestRule, from)
 
 	// Bundled declarations are accessed through their publication; other providers need direct access.
 	if packageConfig.ResolveToJavaExports() && isJvmLibrary(c, r.Kind()) {
@@ -366,6 +369,27 @@ func (jr *Resolver) configWithoutPublishedArtifact(pc *javaconfig.Config, from l
 		return pc
 	}
 	return jr.configWithoutProviderArtifact(pc, label.New("", from.Pkg, from.Name))
+}
+
+type resolveTarget struct {
+	rule    *rule.Rule
+	imports types.ResolveInput
+	from    label.Label
+}
+
+func (jr *Resolver) effectiveTargetConfig(
+	c *config.Config,
+	ix *resolve.RuleIndex,
+	target resolveTarget,
+) (*javaconfig.Config, bool) {
+	pc := configFor(c, target.from.Pkg)
+	if pc == nil {
+		return nil, false
+	}
+	isTestRule := ruleIsTestOnly(target.rule) || isTestRuleKind(c, pc, target.rule.Kind())
+	pc = jr.configWithoutPublishedArtifact(pc, target.from)
+	pc = jr.configWithoutFriendArtifacts(c, pc, ix, target.rule, target.imports, isTestRule, target.from)
+	return pc, isTestRule
 }
 
 func isTestRuleKind(c *config.Config, packageConfig *javaconfig.Config, kind string) bool {
