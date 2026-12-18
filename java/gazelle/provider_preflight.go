@@ -103,9 +103,8 @@ func (t providerPreflightTarget) skipClass(jr *Resolver, attr string, class type
 	if _, found := findClassRuleWithOverride(t.record.config, class); found {
 		return true
 	}
-	pkg := class.PackageName()
-	if _, found := resolve.FindRuleWithOverride(t.record.config, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+	if _, found := findPackageRuleWithOverride(t.record.config, class); found {
 		return true
 	}
-	return java.IsStdlib(pkg)
+	return java.IsStdlib(class.PackageName())
 }

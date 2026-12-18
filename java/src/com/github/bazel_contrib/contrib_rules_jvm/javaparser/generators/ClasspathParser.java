@@ -12,10 +12,16 @@ import com.google.common.collect.Lists;
 import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.AnnotationTree;
 import com.sun.source.tree.ArrayTypeTree;
+import com.sun.source.tree.BlockTree;
+import com.sun.source.tree.CaseTree;
+import com.sun.source.tree.CatchTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.EnhancedForLoopTree;
 import com.sun.source.tree.ExpressionTree;
+import com.sun.source.tree.ForLoopTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.LambdaExpressionTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
@@ -23,7 +29,9 @@ import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.PackageTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.PrimitiveTypeTree;
+import com.sun.source.tree.SwitchTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TryTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.TreeScanner;
@@ -34,6 +42,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -269,6 +278,7 @@ public class ClasspathParser {
     @Nullable private Map<String, String> currentFileImports;
     private Set<String> locallyDefinedClassNames;
     private Set<String> typeParameterNames;
+    private Deque<Set<String>> valueNameScopes;
 
     void popOrThrow(Tree expected) {
       Tree popped = stack.removeLast();
@@ -285,6 +295,7 @@ public class ClasspathParser {
       currentFileImports = new HashMap<>();
       locallyDefinedClassNames = new TreeSet<>();
       typeParameterNames = new TreeSet<>();
+      valueNameScopes = new ArrayDeque<>();
 
       // Pre-scan to collect all class names defined in this compilation unit.
       // This prevents inner/nested class references from being treated as
@@ -404,9 +415,22 @@ public class ClasspathParser {
       for (AnnotationTree annotation : t.getModifiers().getAnnotations()) {
         annotationName(annotation).ifPresent(name -> perClassData().addAnnotation(name));
       }
+      Set<String> classFields = collectClassFieldNames(t);
+      valueNameScopes.addLast(classFields);
       Void ret = super.visitClass(t, v);
+      valueNameScopes.removeLast();
       popOrThrow(t);
       return ret;
+    }
+
+    private Set<String> collectClassFieldNames(ClassTree t) {
+      Set<String> classFields = new HashSet<>();
+      for (Tree member : t.getMembers()) {
+        if (member instanceof VariableTree) {
+          addValueName(classFields, ((VariableTree) member).getName().toString());
+        }
+      }
+      return classFields;
     }
 
     @Override
@@ -461,8 +485,90 @@ public class ClasspathParser {
             .ifPresent(name -> perClassData().addMethodAnnotation(m.getName().toString(), name));
       }
 
+      Set<String> methodScope = new HashSet<>();
+      for (VariableTree param : m.getParameters()) {
+        addValueName(methodScope, param.getName().toString());
+      }
+      valueNameScopes.addLast(methodScope);
       Void ret = super.visitMethod(m, v);
+      valueNameScopes.removeLast();
       popOrThrow(m);
+      return ret;
+    }
+
+    @Override
+    public Void visitBlock(BlockTree node, Void v) {
+      valueNameScopes.addLast(new HashSet<>());
+      Void ret = super.visitBlock(node, v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitForLoop(ForLoopTree node, Void v) {
+      valueNameScopes.addLast(new HashSet<>());
+      Void ret = super.visitForLoop(node, v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitEnhancedForLoop(EnhancedForLoopTree node, Void v) {
+      scan(node.getExpression(), v);
+      valueNameScopes.addLast(new HashSet<>());
+      scan(node.getVariable(), v);
+      Void ret = scan(node.getStatement(), v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitCatch(CatchTree node, Void v) {
+      valueNameScopes.addLast(new HashSet<>());
+      Void ret = super.visitCatch(node, v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitTry(TryTree node, Void v) {
+      valueNameScopes.addLast(new HashSet<>());
+      scan(node.getResources(), v);
+      scan(node.getBlock(), v);
+      valueNameScopes.removeLast();
+      scan(node.getCatches(), v);
+      return scan(node.getFinallyBlock(), v);
+    }
+
+    @Override
+    public Void visitLambdaExpression(LambdaExpressionTree node, Void v) {
+      Set<String> lambdaScope = new HashSet<>();
+      for (VariableTree param : node.getParameters()) {
+        addValueName(lambdaScope, param.getName().toString());
+      }
+      valueNameScopes.addLast(lambdaScope);
+      Void ret = super.visitLambdaExpression(node, v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitSwitch(SwitchTree node, Void v) {
+      scan(node.getExpression(), v);
+      valueNameScopes.addLast(new HashSet<>());
+      Void ret = scan(node.getCases(), v);
+      valueNameScopes.removeLast();
+      return ret;
+    }
+
+    @Override
+    public Void visitCase(CaseTree node, Void v) {
+      if (node.getStatements() != null) {
+        return super.visitCase(node, v);
+      }
+      valueNameScopes.addLast(new HashSet<>());
+      Void ret = super.visitCase(node, v);
+      valueNameScopes.removeLast();
       return ret;
     }
 
@@ -482,7 +588,7 @@ public class ClasspathParser {
     }
 
     private void maybeRecordMemberReceiverType(ExpressionTree container) {
-      if (isLowercaseUnimportedOneDotReceiver(container)) {
+      if (isNonTypeReceiver(container)) {
         return;
       }
       String receiverTypeName = memberReceiverTypeName(container);
@@ -497,19 +603,35 @@ public class ClasspathParser {
       }
     }
 
-    private boolean isLowercaseUnimportedOneDotReceiver(ExpressionTree container) {
-      if (!(container instanceof MemberSelectTree)) {
-        return false;
+    private boolean isNonTypeReceiver(ExpressionTree container) {
+      ExpressionTree current = container;
+      while (current instanceof MemberSelectTree) {
+        String memberName = ((MemberSelectTree) current).getIdentifier().toString();
+        if ("this".equals(memberName) || "super".equals(memberName)) {
+          return true;
+        }
+        current = ((MemberSelectTree) current).getExpression();
       }
-      ExpressionTree root = ((MemberSelectTree) container).getExpression();
-      if (root.getKind() != Tree.Kind.IDENTIFIER) {
-        return false;
+      if (current.getKind() != Tree.Kind.IDENTIFIER) {
+        return true;
       }
-      String rootName = root.toString();
-      if (rootName.isEmpty() || currentFileImports.containsKey(rootName)) {
-        return false;
+      String rootName = current.toString();
+      return "this".equals(rootName) || "super".equals(rootName) || isValueNameInScope(rootName);
+    }
+
+    private boolean isValueNameInScope(String name) {
+      for (Set<String> scope : valueNameScopes) {
+        if (scope.contains(name)) {
+          return true;
+        }
       }
-      return Character.isLowerCase(rootName.codePointAt(0));
+      return false;
+    }
+
+    private void addValueName(Set<String> scope, String name) {
+      if (!name.isEmpty()) {
+        scope.add(name);
+      }
     }
 
     @Nullable
@@ -562,13 +684,17 @@ public class ClasspathParser {
         }
       }
 
+      Set<String> currentScope = valueNameScopes.peekLast();
+      if (currentScope != null) {
+        addValueName(currentScope, node.getName().toString());
+      }
+
       return super.visitVariable(node, unused);
     }
 
-    @Nullable
-    private Set<String> checkFullyQualifiedType(Tree identifier) {
+    private Set<String> checkFullyQualifiedType(@Nullable Tree identifier) {
       if (identifier == null) {
-        return null;
+        return Set.of();
       }
       Set<String> types = new TreeSet<>();
       if (identifier.getKind() == Tree.Kind.IDENTIFIER
@@ -587,7 +713,7 @@ public class ClasspathParser {
         }
       } else if (identifier.getKind() == Tree.Kind.PARAMETERIZED_TYPE) {
         Tree baseType = ((ParameterizedTypeTree) identifier).getType();
-        checkFullyQualifiedType(baseType);
+        types.addAll(checkFullyQualifiedType(baseType));
         ((ParameterizedTypeTree) identifier)
             .getTypeArguments().stream()
                 .flatMap(t -> checkFullyQualifiedType(t).stream())

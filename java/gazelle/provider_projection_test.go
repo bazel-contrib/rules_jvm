@@ -36,6 +36,7 @@ func TestPublicationsDeclareKotlinStdlibWithConsumerScope(t *testing.T) {
 		"removed stdlib API export":          {existingExport: `"@maven//:org_jetbrains_kotlin_kotlin_stdlib",`, want: "runtime_deps"},
 		"stdlib in public API":               {api: "kotlin.Pair", want: "exports"},
 		"stdlib reflection interface":        {api: "kotlin.reflect.KClass", want: "exports"},
+		"synthetic reflection function":      {api: "kotlin.reflect.KFunction3", want: "runtime_deps"},
 		"reflection is a separate artefact":  {api: "kotlin.reflect.full.KClasses", want: "runtime_deps"},
 		"configured Maven repository":        {repository: "dependencies", want: "runtime_deps"},
 		"retained runtime expression":        {publicationAttrs: `runtime_deps = select({"//:enabled": ["@runtime//:extra"], "//conditions:default": []}),`, want: "runtime_deps"},

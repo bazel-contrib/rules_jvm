@@ -778,10 +778,10 @@ public class ClasspathParserTest {
     Files.writeString(
         tempDir.resolve("GenericExports.java"),
         "package demo;\n"
-            + "import example.Container;\n"
-            + "import example.Item;\n"
-            + "import example.Nested;\n"
-            + "import example.Direct;\n"
+            + "import wrapper.Container;\n"
+            + "import item.Item;\n"
+            + "import nested.Nested;\n"
+            + "import direct.Direct;\n"
             + "public interface GenericExports {\n"
             + "  Container<Item> single();\n"
             + "  Container<Nested<Item>> nested();\n"
@@ -791,10 +791,103 @@ public class ClasspathParserTest {
 
     ParsedPackageData data = parser.parseClasses(tempDir, List.of("GenericExports.java"));
 
-    assertEquals(Set.of("example.Item", "example.Direct"), data.exportedTypes);
     assertEquals(
-        Set.of("example.Container", "example.Item", "example.Nested", "example.Direct"),
+        Set.of("wrapper.Container", "nested.Nested", "item.Item", "direct.Direct"),
+        data.exportedTypes);
+    assertEquals(
+        Set.of("wrapper.Container", "nested.Nested", "item.Item", "direct.Direct"), data.usedTypes);
+  }
+
+  @Test
+  public void oneSegmentPackageReceiversAreRecordedWhileScopedValuesAreExcluded(
+      @TempDir Path tempDir) throws IOException {
+    Files.writeString(
+        tempDir.resolve("SingleSegmentPackageReceivers.java"),
+        "package demo;\n"
+            + "public class SingleSegmentPackageReceivers {\n"
+            + "  private Object fieldObj;\n"
+            + "  public void run(Object paramObj) {\n"
+            + "    Object localObj = null;\n"
+            + "    foo.Utility.create();\n"
+            + "    Object c = bar.Constants.DEFAULT;\n"
+            + "    localObj.TransmissionResults.trim();\n"
+            + "    paramObj.AddressLine1.replaceFirst();\n"
+            + "    fieldObj.NestedField.call();\n"
+            + "    this.fieldObj.NestedField.call();\n"
+            + "    for (Object loopVar : new Object[0]) {\n"
+            + "      loopVar.NestedItem.process();\n"
+            + "    }\n"
+            + "    try {\n"
+            + "      baz.Scoped.run();\n"
+            + "    } catch (RuntimeException ex) {\n"
+            + "      ex.Detail.format();\n"
+            + "    }\n"
+            + "  }\n"
+            + "}\n");
+
+    ParsedPackageData data =
+        parser.parseClasses(tempDir, List.of("SingleSegmentPackageReceivers.java"));
+
+    assertEquals(Set.of("foo.Utility", "bar.Constants", "baz.Scoped"), data.usedTypes);
+  }
+
+  @Test
+  public void singleSegmentPackageReceiversRespectLoopTryAndSwitchScopes(@TempDir Path tempDir)
+      throws IOException {
+    Files.writeString(
+        tempDir.resolve("ScopedReceivers.java"),
+        "package demo;\n"
+            + "public class ScopedReceivers {\n"
+            + "  void test(int n) throws Exception {\n"
+            + "    for (String iter : iter.Source.items()) {\n"
+            + "      iter.Length();\n"
+            + "    }\n"
+            + "    try (AutoCloseable res = null) {\n"
+            + "      res.Close();\n"
+            + "    } catch (Exception e) {\n"
+            + "      res.CatchHelper.log(e);\n"
+            + "    } finally {\n"
+            + "      res.FinallyHelper.done();\n"
+            + "    }\n"
+            + "    switch (n) {\n"
+            + "      case 1:\n"
+            + "        Object sw = null;\n"
+            + "        break;\n"
+            + "      case 2:\n"
+            + "        sw.Fake();\n"
+            + "        break;\n"
+            + "    }\n"
+            + "    sw.AfterSwitch.run();\n"
+            + "  }\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(tempDir, List.of("ScopedReceivers.java"));
+
+    assertEquals(
+        Set.of("iter.Source", "res.CatchHelper", "res.FinallyHelper", "sw.AfterSwitch"),
         data.usedTypes);
+  }
+
+  @Test
+  public void unrelatedLocalLowercaseClassDoesNotHidePackageQualifiedType(@TempDir Path tempDir)
+      throws IOException {
+    Files.writeString(
+        tempDir.resolve("LocalLowercaseType.java"),
+        "package demo;\n"
+            + "public class LocalLowercaseType {\n"
+            + "  static class com {}\n"
+            + "  static class LocalType {\n"
+            + "    static class Inner {}\n"
+            + "  }\n"
+            + "  public com.vendor.Widget build(LocalType.Inner inner) {\n"
+            + "    return null;\n"
+            + "  }\n"
+            + "}\n");
+
+    ParsedPackageData data = parser.parseClasses(tempDir, List.of("LocalLowercaseType.java"));
+
+    assertEquals(Set.of("com.vendor.Widget"), data.usedTypes);
+    assertEquals(Set.of("com.vendor.Widget"), data.exportedTypes);
   }
 
   private <T> TreeSet<T> treeSet(T... values) {
