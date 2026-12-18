@@ -250,6 +250,7 @@ go_test(
         "export_boundary_api_test.go",
         "generate_test.go",
         "lang_test.go",
+        "main_ownership_test.go",
         "maven_prefix_fallback_test.go",
         "module_name_test.go",
         "outer_class_override_test.go",
