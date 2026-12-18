@@ -242,6 +242,22 @@ public class KtParserTest {
   }
 
   @Test
+  public void reusedParserReflectsInPlaceFileEdits(@TempDir Path root) throws IOException {
+    Path source = root.resolve("Example.kt");
+    Files.writeString(
+        source, "package example\nimport external.First\nclass Example(val value: First)");
+    ParsedPackageData initial = parser.parseClasses(List.of(source));
+    assertTrue(initial.usedTypes.contains("external.First"));
+
+    Files.writeString(
+        source,
+        "\uFEFFpackage example\r\nimport external.Second\r\nclass Example(val value: Second)");
+    ParsedPackageData updated = parser.parseClasses(List.of(source));
+    assertTrue(updated.usedTypes.contains("external.Second"));
+    assertFalse(updated.usedTypes.contains("external.First"));
+  }
+
+  @Test
   public void filesKeepImportsIsolatedRegardlessOfOrder(@TempDir Path root) throws IOException {
     Path imported = root.resolve("Imported.kt");
     Path samePackage = root.resolve("SamePackage.kt");

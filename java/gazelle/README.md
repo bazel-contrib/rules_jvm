@@ -219,14 +219,16 @@ The Java plugin for Gazelle adds the following flags to the command line options
 | java-batch-size                               | 512                                                        |
 | Maximum Java packages per parser request; set to 0 to disable prefetch. |
 | java-parser-workers                           | 0                                                          |
-| Maximum concurrent parser requests. The default uses available logical CPUs, respecting affinity and inherited Linux container quotas. Results are retained only for the current run; rule generation and export finalisation keep their existing ordering. |
+| Maximum concurrent parser requests. The default uses available logical CPUs, respecting affinity and inherited Linux container quotas. In-memory prefetch results live only for the current run; rule generation and export finalisation keep their existing ordering. |
 
-Java sources are parsed with JavaParser, with javac as a fallback for unsupported syntax.
-Prefetched results live only for the current run and are reused only when Gazelle selects
-exactly the same Java files. Mixed-language packages can reuse completed Java results when
-both languages report the same non-empty package; otherwise they use the combined parser.
-Kotlin requests reuse one compiler environment per parser server and are serialised, with
-fresh metadata for each request. No results are retained between runs.
+Java sources are parsed directly with `javac` (`JavacTask`) from the parser's JDK.
+In-memory prefetched results live only for the current run and are reused only when Gazelle
+selects exactly the same Java files. Mixed-language packages can reuse completed Java results
+when both languages report the same non-empty package; otherwise they use the combined parser.
+Kotlin requests reuse one compiler environment per parser server and are serialised, parsing
+current file contents into fresh metadata for each request. Neither the in-memory prefetch map
+nor the Kotlin compiler environment retains state between runs; parsed package metadata is
+persisted across runs by the [parser cache](#parser-cache) when enabled.
 
 ## Directives
 

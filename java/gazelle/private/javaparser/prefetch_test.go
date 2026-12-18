@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -474,6 +475,67 @@ func TestPrefetchedPackagesKeepTheParserAlive(t *testing.T) {
 	}
 }
 
+func TestPrefetchedPackagesReturnMetadataWhenKeepAliveFails(t *testing.T) {
+	root := t.TempDir()
+	writeJavaFile(t, root, "src/A.java")
+	client := &prefetchTestClient{}
+	runner := &Runner{rpc: client, logger: zerolog.Nop()}
+	startPrefetchForTest(t, runner, root, []SourceRoot{{Rel: "src"}}, 1)
+	runner.WaitForPrefetch()
+	runner.prefetch.started = time.Now().Add(-time.Minute)
+	client.failKeepAlive = true
+	for range 2 {
+		result, err := runner.ParsePackage(context.Background(), &ParsePackageRequest{Rel: "src", Files: []string{"A.java"}})
+		if err != nil {
+			t.Fatalf("ParsePackage failed on keepalive error: %v", err)
+		}
+		if result.Name.Name != "prefetched" {
+			t.Fatalf("package = %q, want prefetched", result.Name.Name)
+		}
+	}
+	if got := client.keepAliveCalls.Load(); got != 1 {
+		t.Fatalf("keepalive calls = %d, want 1", got)
+	}
+}
+
+func TestPrefetchBatchCountAvoidsSignedOverflow(t *testing.T) {
+	t.Run("batchCount", func(t *testing.T) {
+		for _, tc := range []struct {
+			total     int
+			batchSize int
+			want      int
+		}{
+			{0, 512, 0},
+			{0, math.MaxInt, 0},
+			{1, math.MaxInt, 1},
+			{2, math.MaxInt, 1},
+			{4, 2, 2},
+			{5, 2, 3},
+			{math.MaxInt, 1, math.MaxInt},
+			{math.MaxInt, math.MaxInt, 1},
+		} {
+			if got := batchCount(tc.total, tc.batchSize); got != tc.want {
+				t.Errorf("batchCount(%d, %d) = %d, want %d", tc.total, tc.batchSize, got, tc.want)
+			}
+		}
+	})
+	t.Run("StartPrefetch at MaxInt", func(t *testing.T) {
+		root := t.TempDir()
+		writeJavaFile(t, root, "src/p0/A.java")
+		writeJavaFile(t, root, "src/p1/A.java")
+		client := &prefetchTestClient{}
+		runner := &Runner{rpc: client, logger: zerolog.Nop(), parserSlots: make(chan struct{}, 2)}
+		startPrefetchForTest(t, runner, root, []SourceRoot{{Rel: "src", Recursive: true}}, math.MaxInt)
+		runner.WaitForPrefetch()
+		if got := client.batchCalls.Load(); got != 1 {
+			t.Fatalf("batch calls = %d, want 1", got)
+		}
+		if got := len(runner.prefetch.packages); got != 2 {
+			t.Fatalf("prefetched packages = %d, want 2", got)
+		}
+	})
+}
+
 func TestDiscoveryKeepAliveRepeatsAndCancelsPendingRequests(t *testing.T) {
 	client := &discoveryKeepAliveClient{
 		requests:  make(chan *pb.ParsePackageRequest, 2),
@@ -746,12 +808,16 @@ type prefetchTestClient struct {
 	largestBatch   atomic.Int32
 	omitPackages   bool
 	failRPC        bool
+	failKeepAlive  bool
 	duringBatch    func()
 }
 
 func (c *prefetchTestClient) ParsePackage(_ context.Context, request *pb.ParsePackageRequest, _ ...grpc.CallOption) (*pb.Package, error) {
 	if len(request.Files) == 0 {
 		c.keepAliveCalls.Add(1)
+		if c.failKeepAlive {
+			return nil, fmt.Errorf("keepalive failed")
+		}
 		return &pb.Package{}, nil
 	}
 	c.ordinaryCalls.Add(1)

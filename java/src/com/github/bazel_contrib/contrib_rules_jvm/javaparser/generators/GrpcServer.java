@@ -34,6 +34,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -140,25 +141,68 @@ public class GrpcServer {
     return new String(out);
   }
 
-  private static void addClasspathFile(Path path, Set<Path> files) throws IOException {
+  static List<Path> resolveClasspathFiles(String classPath) throws IOException {
+    Set<Path> visited = new HashSet<>();
+    Set<Path> files = new LinkedHashSet<>();
+    for (String entry : classPath.split(File.pathSeparator)) {
+      if (!entry.isEmpty()) {
+        addClasspathFile(Path.of(entry), visited, files);
+      }
+    }
+    return new ArrayList<>(files);
+  }
+
+  private static void addClasspathFile(Path path, Set<Path> visited, Set<Path> files)
+      throws IOException {
     Path file = path.toAbsolutePath().normalize();
     // JAR manifests can name optional dependencies that the JVM skips when absent.
-    if (!Files.exists(file) || !files.add(file)) {
+    if (!Files.exists(file) || !visited.add(file)) {
       return;
     }
-    // Java launchers can hide dependencies behind a manifest-only classpath JAR.
+    if (!Files.isRegularFile(file)) {
+      files.add(file);
+      return;
+    }
+    // Java launchers can hide dependencies behind a transient manifest-only classpath JAR.
+    List<Path> dependencies;
+    boolean manifestOnlyClasspathJar;
     try (var jar = new JarFile(file.toFile())) {
-      var manifest = jar.getManifest();
-      if (manifest == null) {
-        return;
-      }
-      String dependencies = manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
-      if (dependencies != null) {
-        for (String dependency : dependencies.trim().split("\\s+")) {
-          addClasspathFile(Path.of(file.toUri().resolve(dependency)), files);
-        }
+      dependencies = manifestClassPathEntries(jar, file);
+      manifestOnlyClasspathJar = !dependencies.isEmpty() && isManifestOnlyJar(jar);
+    }
+    if (!manifestOnlyClasspathJar) {
+      files.add(file);
+    }
+    for (Path dependency : dependencies) {
+      addClasspathFile(dependency, visited, files);
+    }
+  }
+
+  private static List<Path> manifestClassPathEntries(JarFile jar, Path jarFile) throws IOException {
+    var manifest = jar.getManifest();
+    if (manifest == null) {
+      return List.of();
+    }
+    String classPath = manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+    if (classPath == null || classPath.trim().isEmpty()) {
+      return List.of();
+    }
+    List<Path> dependencies = new ArrayList<>();
+    for (String dependency : classPath.trim().split("\\s+")) {
+      dependencies.add(Path.of(jarFile.toUri().resolve(dependency)));
+    }
+    return dependencies;
+  }
+
+  private static boolean isManifestOnlyJar(JarFile jar) {
+    var entries = jar.entries();
+    while (entries.hasMoreElements()) {
+      var entry = entries.nextElement();
+      if (!entry.isDirectory() && !JarFile.MANIFEST_NAME.equals(entry.getName())) {
+        return false;
       }
     }
+    return true;
   }
 
   static class GrpcService extends JavaParserGrpc.JavaParserImplBase implements AutoCloseable {
@@ -208,10 +252,7 @@ public class GrpcServer {
         StreamObserver<GetCacheIdentityResponse> responseObserver) {
       timeoutHandler.startedRequest();
       try {
-        Set<Path> classpath = new LinkedHashSet<>();
-        for (String file : System.getProperty("java.class.path").split(File.pathSeparator)) {
-          addClasspathFile(Path.of(file), classpath);
-        }
+        List<Path> classpath = resolveClasspathFiles(System.getProperty("java.class.path", ""));
         String runtime =
             Arrays.stream(
                     new String[] {
@@ -227,7 +268,7 @@ public class GrpcServer {
                 .collect(Collectors.joining("\n"));
         responseObserver.onNext(
             GetCacheIdentityResponse.newBuilder()
-                .setIdentity(parserIdentity(new ArrayList<>(classpath), runtime))
+                .setIdentity(parserIdentity(classpath, runtime))
                 .build());
         responseObserver.onCompleted();
       } catch (Exception ex) {

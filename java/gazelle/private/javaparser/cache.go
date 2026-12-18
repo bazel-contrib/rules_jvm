@@ -375,9 +375,7 @@ func (r *Runner) parseOnDemand(ctx context.Context, request *pb.ParsePackageRequ
 	key, keyErr := r.cache.key(request)
 	if keyErr == nil {
 		if metadata, ok := r.cache.get(key); ok {
-			if err := r.keepParserAlive(ctx); err != nil {
-				return nil, err
-			}
+			r.keepParserAlive(ctx)
 			return metadata, nil
 		}
 	}
@@ -410,9 +408,7 @@ func (r *Runner) parseBatch(ctx context.Context, batch []*pb.ParsePackageRequest
 		missing = append(missing, request)
 	}
 	if len(missing) == 0 {
-		if err := r.keepParserAlive(ctx); err != nil {
-			return nil, err
-		}
+		r.keepParserAlive(ctx)
 		return result, nil
 	}
 	response, err := r.parseBatchUncached(ctx, missing)
