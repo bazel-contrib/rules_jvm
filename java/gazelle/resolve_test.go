@@ -1515,7 +1515,13 @@ func testConfig(t *testing.T, args ...string) (*config.Config, []language.Langua
 	}
 
 	l := NewLanguage()
-	l.(*javaLang).mavenResolver = &testResolver{}
+	javaLangInstance := l.(*javaLang)
+	javaLangInstance.mavenResolver = &testResolver{}
+	t.Cleanup(func() {
+		if javaLangInstance.parser != nil && javaLangInstance.parser.ServerManager() != nil {
+			javaLangInstance.parser.ServerManager().Shutdown()
+		}
+	})
 
 	langs := []language.Language{
 		proto.NewLanguage(),

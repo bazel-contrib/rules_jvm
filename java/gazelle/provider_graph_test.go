@@ -62,11 +62,11 @@ func TestSubtreeExportsOwnSourcePackagesAcrossGranularities(t *testing.T) {
 				if directory == "module/support" {
 					r.SetAttr("testonly", true)
 				}
-				source, err := filepath.Rel(pkg, directory+"/Type.java")
+				source, err := filepath.Rel(filepath.FromSlash(pkg), filepath.FromSlash(directory+"/Type.java"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				r.SetAttr("srcs", []string{source})
+				r.SetAttr("srcs", []string{filepath.ToSlash(source)})
 				r.SetPrivateAttr(providerFactsKey, generatedProviderFacts{kind: "java_library", sourceSet: productionSourceSet, sources: []compilation.SourceFacts{facts}})
 				jr.Imports(c, r, rule.EmptyFile(pkg+"/BUILD.bazel", pkg))
 			}

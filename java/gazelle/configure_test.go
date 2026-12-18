@@ -39,6 +39,11 @@ func TestFlagParsing(t *testing.T) {
 
 func TestConfigureWarnsOnDuplicateResolveDirectives(t *testing.T) {
 	lang := NewLanguage().(*javaLang)
+	t.Cleanup(func() {
+		if lang.parser != nil && lang.parser.ServerManager() != nil {
+			lang.parser.ServerManager().Shutdown()
+		}
+	})
 	var logs bytes.Buffer
 	lang.logger = zerolog.New(&logs)
 	configurer := NewConfigurer(lang)
@@ -83,7 +88,7 @@ func TestSourceSetDetectionIncludesKotlin(t *testing.T) {
 	for _, directory := range []string{"java", "kotlin", "resources"} {
 		for _, sourceSet := range []string{"main", "test", "sample"} {
 			t.Run(sourceSet+"/"+directory, func(t *testing.T) {
-				c, langs, configurers := testConfig(t, "-repo_root="+t.TempDir(), "-java-batch-size=0")
+				c, _, configurers := testConfig(t, "-repo_root="+t.TempDir(), "-java-batch-size=0")
 				root := "service/src/" + sourceSet
 				rel := root + "/" + directory + "/com/example"
 				for _, pkg := range []string{"", "service", "service/src", root, root + "/" + directory, root + "/" + directory + "/com", rel} {
@@ -91,7 +96,6 @@ func TestSourceSetDetectionIncludesKotlin(t *testing.T) {
 						configurer.Configure(c, pkg, nil)
 					}
 				}
-				t.Cleanup(langs[1].(*javaLang).parser.ServerManager().Shutdown)
 				cfg := c.Exts[languageName].(javaconfig.Configs)[rel]
 				require.Equal(t, root, cfg.SourcesetRoot())
 				require.Equal(t, root+"/resources", cfg.StripResourcesPrefix())
@@ -144,7 +148,6 @@ func TestKotlinTestFriendsUseConfiguredSourceSetRoots(t *testing.T) {
 				l.kotlinLibraries["//"+directory+":library"] = true
 				ix.AddRule(c, r, f)
 			}
-			t.Cleanup(l.parser.ServerManager().Shutdown)
 			ix.Finish()
 			consumer := rule.NewRule("java_test_suite", "example")
 			consumer.SetAttr("srcs", []string{"ExampleTest.kt"})
@@ -204,7 +207,6 @@ func TestResolveToJavaExportsDirectiveScopesActualDependencies(t *testing.T) {
 			configurer.Configure(c, entry.directory, file)
 		}
 	}
-	t.Cleanup(l.parser.ServerManager().Shutdown)
 	producer, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`
 java_library(name = "member", srcs = ["Api.java"], visibility = ["//visibility:public"])
 java_export(name = "publication", exports = [":member"], visibility = ["//visibility:public"])

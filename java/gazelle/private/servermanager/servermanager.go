@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	pb "github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser/proto/gazelle/java/javaparser/v0"
@@ -120,29 +123,72 @@ func cleanupFailedConnect(cmd *exec.Cmd, tmpdir string) {
 	_ = os.RemoveAll(tmpdir)
 }
 
+const (
+	winErrAccessDenied     = syscall.Errno(5)
+	winErrSharingViolation = syscall.Errno(32)
+	winErrLockViolation    = syscall.Errno(33)
+)
+
+type portReader struct {
+	timeout      time.Duration
+	pollInterval time.Duration
+	readFile     func(string) ([]byte, error)
+	goos         string
+}
+
 func readPort(path string) (int32, error) {
-	startTime := time.Now()
+	return portReader{
+		timeout:      10 * time.Second,
+		pollInterval: 10 * time.Millisecond,
+		readFile:     os.ReadFile,
+		goos:         runtime.GOOS,
+	}.read(path)
+}
+
+func (r portReader) read(path string) (int32, error) {
+	deadline := time.Now().Add(r.timeout)
 	for {
-		if time.Now().Sub(startTime) > 10*time.Second {
-			return 0, fmt.Errorf("timed out waiting for port file to be written by javaparser server")
+		bs, err := r.readFile(path)
+		if err != nil {
+			if !isRetryablePortReadErr(err, r.goos) {
+				return 0, err
+			}
+			if time.Now().After(deadline) {
+				return 0, fmt.Errorf("timed out waiting for port file to be written by javaparser server: %w", err)
+			}
+			time.Sleep(r.pollInterval)
+			continue
 		}
 
-		bs, err := os.ReadFile(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				time.Sleep(10 * time.Millisecond)
-				continue
+		portStr := strings.TrimSpace(string(bs))
+		if portStr == "" {
+			if time.Now().After(deadline) {
+				return 0, fmt.Errorf("timed out waiting for port file to be written by javaparser server: port file %q is empty", path)
 			}
-			return 0, err
-		} else {
-			portStr := string(bs)
-			port, err := strconv.ParseInt(portStr, 10, 32)
-			if err != nil {
-				return 0, fmt.Errorf("error parsing port (%q) written by javaparser server: %w", portStr, err)
-			}
-			return int32(port), nil
+			time.Sleep(r.pollInterval)
+			continue
 		}
+
+		port, err := strconv.ParseInt(portStr, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("error parsing port (%q) written by javaparser server: %w", portStr, err)
+		}
+		return int32(port), nil
 	}
+}
+
+func isRetryablePortReadErr(err error, goos string) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if goos != "windows" {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == winErrAccessDenied || errno == winErrSharingViolation || errno == winErrLockViolation
+	}
+	return false
 }
 
 func (m *ServerManager) Shutdown() {

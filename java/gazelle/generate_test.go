@@ -282,7 +282,6 @@ func configuredAggregateForTest(t *testing.T, granularity string) (*javaLang, *c
 	cfg.SetGenerateBinary(false)
 	c.Exts[languageName].(javaconfig.Configs)["module"] = cfg
 	l.Configure(c, "module", nil)
-	t.Cleanup(l.parser.ServerManager().Shutdown)
 	return l, c, cfg
 }
 
