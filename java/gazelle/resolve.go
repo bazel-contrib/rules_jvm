@@ -544,22 +544,9 @@ func ruleTestOnlyValue(r *rule.Rule) (testonly, known bool) {
 // synthesized by the compiler. kotlin-reflect provides these built-ins without
 // corresponding class entries for Maven's exact-class index.
 func resolveKotlinReflectionFunctionClass(pc *javaconfig.Config, className types.ClassName) label.Label {
-	const prefix = "kotlin.reflect.KFunction"
-	name := className.FullyQualifiedClassName()
-	if !strings.HasPrefix(name, prefix) {
+	if !kotlin.IsReflectFunctionClass(className) {
 		return label.NoLabel
 	}
-
-	functionArity := strings.TrimPrefix(name, prefix)
-	if functionArity == "" {
-		return label.NoLabel
-	}
-	for _, digit := range functionArity {
-		if digit < '0' || digit > '9' {
-			return label.NoLabel
-		}
-	}
-
 	return maven.LabelFromArtifact(pc.MavenRepositoryName(), "org.jetbrains.kotlin:kotlin-reflect")
 }
 
@@ -617,12 +604,22 @@ func findClassRuleWithOverride(c *config.Config, className types.ClassName) (lab
 		return ol, true
 	}
 
-	outerName := className.FullyQualifiedOuterClassName()
-	if outerName == exactName {
-		return label.NoLabel, false
+	for _, enclosing := range className.EnclosingClassNames() {
+		importSpec.Imp = enclosing.FullyQualifiedClassName()
+		if ol, found := resolve.FindRuleWithOverride(c, importSpec, languageName); found {
+			return ol, true
+		}
 	}
-	importSpec.Imp = outerName
-	return resolve.FindRuleWithOverride(c, importSpec, languageName)
+	return label.NoLabel, false
+}
+
+func findPackageRuleWithOverride(c *config.Config, className types.ClassName) (label.Label, bool) {
+	for _, pkg := range className.CandidatePackageNames() {
+		if ol, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+			return ol, true
+		}
+	}
+	return label.NoLabel, false
 }
 
 func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) map[label.Label]bool {
@@ -659,7 +656,7 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 				resolvedPackages[pkg] = true
 				continue
 			}
-			if override, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName); found {
+			if override, found := findPackageRuleWithOverride(c, class); found {
 				addOverride(override)
 				resolvedPackages[pkg] = true
 				continue

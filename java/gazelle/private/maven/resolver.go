@@ -457,8 +457,14 @@ func (r *resolver) ResolveClass(className types.ClassName, excludedArtifacts map
 		return r.ResolveExactClass(className, excludedArtifacts, mavenRepositoryName)
 	}
 	// rules_jvm_external indexes top-level classes; nested classes share their jar.
-	outer := types.NewClassName(className.PackageName(), className.BareOuterClassName())
-	return r.ResolveExactClass(outer, excludedArtifacts, mavenRepositoryName)
+	// Walk enclosing candidates longest-first so packages with uppercase segments
+	// (e.g. "com.Example.api.Widget.Builder") find "com.Example.api.Widget".
+	for _, enclosing := range className.EnclosingClassNames() {
+		if _, found := r.classIndex[enclosing.FullyQualifiedClassName()]; found {
+			return r.ResolveExactClass(enclosing, excludedArtifacts, mavenRepositoryName)
+		}
+	}
+	return label.NoLabel, nil
 }
 
 func (r *resolver) ResolveExactClass(className types.ClassName, excludedArtifacts map[string]struct{}, mavenRepositoryName string) (label.Label, error) {

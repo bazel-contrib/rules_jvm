@@ -56,6 +56,18 @@ class TypeNameResolverTest {
   }
 
   @Test
+  void lowercasePackageQualifiedNameIsNotSuppressedByExcludedLocalType() {
+    assertEquals(
+        Optional.of("com.vendor.Widget"),
+        TypeNameResolver.resolve("com.vendor.Widget", Map.of(), "pkg", Set.of("com")));
+  }
+
+  @Test
+  void excludedLowercaseBareNameIsStillSuppressed() {
+    assertEquals(Optional.empty(), TypeNameResolver.resolve("com", Map.of(), "pkg", Set.of("com")));
+  }
+
+  @Test
   void excludedNameSuppressesSamePackageFallback() {
     assertEquals(
         Optional.empty(),

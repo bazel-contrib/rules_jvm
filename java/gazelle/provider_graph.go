@@ -1376,8 +1376,12 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 					}
 				}
 			}
-			outer := types.NewClassName(class.PackageName(), class.BareOuterClassName())
-			owners = registry.ProvidersForClass(outer)
+			for _, enclosing := range class.EnclosingClassNames() {
+				owners = registry.ProvidersForClass(enclosing)
+				if len(owners) > 0 {
+					break
+				}
+			}
 		}
 		if len(owners) == 0 {
 			// Package neighbours are a fallback only after Maven ownership misses.
@@ -1393,7 +1397,12 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 					}
 				}
 			}
-			owners = registry.ProvidersForPackage(class.PackageName())
+			for _, candidatePkg := range class.CandidatePackageNames() {
+				owners = registry.ProvidersForPackage(candidatePkg)
+				if len(owners) > 0 {
+					break
+				}
+			}
 			fromPackageFallback = true
 		}
 		addOwner(owners, class.PackageName(), !fromPackageFallback)
