@@ -314,7 +314,11 @@ func sourceGraph(byDirectory map[string]SourceFacts, dependencies map[string][]s
 			InternalAccessBoundary: fact.internalAccessBoundary,
 		}
 		if includeInternal {
-			pkg.ImportedClasses = sorted_set.NewSortedSetFn(fact.importedClasses, types.ClassNameLess)
+			imported := sorted_set.NewSortedSetFn(fact.importedClasses, types.ClassNameLess)
+			for _, candidate := range fact.defaultImportSamePackageClasses {
+				imported.Add(candidate)
+			}
+			pkg.ImportedClasses = imported
 			pkg.InternalClasses = sorted_set.NewSortedSetFn(fact.internalClasses, types.ClassNameLess)
 			pkg.AmbiguousInternalClasses = sorted_set.NewSortedSetFn(fact.ambiguousInternalClasses, types.ClassNameLess)
 		}
@@ -412,15 +416,28 @@ func addDependencies(units []CompilationUnit, sets []SourceSetPlan) {
 			for _, importedClass := range fact.importedClasses {
 				owners := visibleOwners(classOwners[importedClass.FullyQualifiedClassName()])
 				if len(owners) == 0 {
-					owners = visibleOwners(classOwners[importedClass.FullyQualifiedOuterClassName()])
+					for _, enclosing := range importedClass.EnclosingClassNames() {
+						owners = visibleOwners(classOwners[enclosing.FullyQualifiedClassName()])
+						if len(owners) > 0 {
+							break
+						}
+					}
 				}
 				if len(owners) == 0 {
 					// TODO: Supply exact provider ownership before this fallback. Maven and
 					// generated classes can otherwise add local edges and force SCC merges
 					// that later resolution cannot undo.
-					owners = visibleOwners(packageOwners[importedClass.PackageName()])
+					for _, candidatePkg := range importedClass.CandidatePackageNames() {
+						owners = visibleOwners(packageOwners[candidatePkg])
+						if len(owners) > 0 {
+							break
+						}
+					}
 				}
 				addOwners(owners)
+			}
+			for _, candidate := range fact.defaultImportSamePackageClasses {
+				addOwners(visibleOwners(classOwners[candidate.FullyQualifiedClassName()]))
 			}
 		}
 		for dependency := range dependencies {

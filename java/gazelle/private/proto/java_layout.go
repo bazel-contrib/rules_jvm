@@ -51,7 +51,7 @@ func GeneratedClasses(
 		if packageName.Name != "" {
 			nestedServiceName = packageName.Name + "." + nestedServiceName
 		}
-		nestedService, err := types.ParseClassName(nestedServiceName)
+		nestedService, err := types.ParseClassNameInPackage(nestedServiceName, packageName)
 		if err == nil {
 			classes.Add(*nestedService)
 		}

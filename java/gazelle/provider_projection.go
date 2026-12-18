@@ -269,7 +269,7 @@ func (jr *Resolver) populateKotlinPublicationDeps(c *config.Config, pc *javaconf
 				attr = "runtime_deps"
 			}
 			for _, class := range p.PublicAPIClasses() {
-				if kotlin.IsStdlib(class.PackageName()) || class.PackageName().Name == "kotlin.reflect" {
+				if kotlin.IsStdlibClass(class) {
 					attr = "exports"
 					break
 				}

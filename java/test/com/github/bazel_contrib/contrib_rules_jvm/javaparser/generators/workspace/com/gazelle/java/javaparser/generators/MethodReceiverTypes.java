@@ -4,7 +4,9 @@ import com.example.ImportedOuter;
 import com.example.UUID;
 
 public class MethodReceiverTypes {
-  public void run() {
+  private Object jsonResp;
+
+  public void run(Object record) {
     jsonResp.TransmissionResults.trim();
     record.AddressLine1.replaceFirst();
 

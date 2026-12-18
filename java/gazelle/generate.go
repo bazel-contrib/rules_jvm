@@ -301,6 +301,8 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 	testJavaFiles := sorted_set.NewSortedSetFn([]javaFile{}, javaFileLess)
 	testJavaImports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 	testJavaImportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	testJavaDefaultImportSamePackageClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	testHelperDefaultImportSamePackageExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 
 	// Java Test files which need to be generated separately from any others because they have explicit attribute overrides.
 	separateTestJavaFiles := make(map[javaFile]separateJavaTestReasons)
@@ -332,11 +334,15 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 					sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
 					sorted_set.NewSortedSetFn(facts.ImportedPackages(), types.PackageNameLess), nil,
 					packageName, declaredOuterClassNames(declaredClasses))
+				addClassesFilteringOutOwnPackage(testJavaDefaultImportSamePackageClasses,
+					facts.DefaultImportSamePackageClasses(), packageName, declaredOuterClassNames(declaredClasses))
 				addAnnotationProcessorClassesAndExtraImports(cfg, facts, annotationProcessorClasses,
 					testJavaImports, testJavaImportedClasses)
 			} else {
 				addFilteringOutOwnPackage(testHelperExports, testHelperExternalExportedClasses,
 					sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess), packageName, declaredOuterClassNames(declaredClasses))
+				addClassesFilteringOutOwnPackage(testHelperDefaultImportSamePackageExportedClasses,
+					facts.DefaultImportSamePackageExportedClasses(), packageName, declaredOuterClassNames(declaredClasses))
 				for _, annotation := range sourceFactAnnotations(facts).SortedSlice() {
 					annotationProcessorClasses.AddAll(cfg.GetAnnotationProcessorPluginClasses(annotation))
 				}
@@ -470,9 +476,11 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 			}
 			if testJavaFiles.Len() == 0 {
 				for _, facts := range sourceSetPlan(plan, testSourceSet).Facts() {
+					localOuter := declaredOuterClassNames(sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess))
 					addFilteringOutOwnPackage(testHelperExports, testHelperExternalExportedClasses,
-						sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess), facts.PackageName(),
-						declaredOuterClassNames(sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess)))
+						sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess), facts.PackageName(), localOuter)
+					addClassesFilteringOutOwnPackage(testHelperDefaultImportSamePackageExportedClasses,
+						facts.DefaultImportSamePackageExportedClasses(), facts.PackageName(), localOuter)
 				}
 			}
 			name := cfg.MapLibraryName(filepath.Base(args.Rel))
@@ -483,24 +491,26 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 				}
 			}
 			l.generateJavaLibrary(generateJavaLibraryArgs{
-				File:                    args.File,
-				Kinds:                   classifierFor(args.Config),
-				Rel:                     args.Rel,
-				LibraryKind:             javaLibraryKind,
-				Result:                  &res,
-				Config:                  cfg,
-				Name:                    name,
-				Srcs:                    srcs,
-				Packages:                packages,
-				Imports:                 testJavaImports,
-				ImportedClasses:         testJavaImportedClasses,
-				Exports:                 testHelperExports,
-				ExportedClasses:         testHelperDeclaredClasses,
-				ExternalExportedClasses: testHelperExternalExportedClasses,
-				AnnotationProcessors:    annotationProcessorClasses,
-				TestOnly:                true,
-				ResourcesDirectRefs:     testResourcesDirectRefs,
-				ResourcesRuntimeDep:     testResourcesRuntimeDep,
+				File:                                    args.File,
+				Kinds:                                   classifierFor(args.Config),
+				Rel:                                     args.Rel,
+				LibraryKind:                             javaLibraryKind,
+				Result:                                  &res,
+				Config:                                  cfg,
+				Name:                                    name,
+				Srcs:                                    srcs,
+				Packages:                                packages,
+				Imports:                                 testJavaImports,
+				ImportedClasses:                         testJavaImportedClasses,
+				DefaultImportSamePackageClasses:         testJavaDefaultImportSamePackageClasses,
+				Exports:                                 testHelperExports,
+				ExportedClasses:                         testHelperDeclaredClasses,
+				ExternalExportedClasses:                 testHelperExternalExportedClasses,
+				DefaultImportSamePackageExportedClasses: testHelperDefaultImportSamePackageExportedClasses,
+				AnnotationProcessors:                    annotationProcessorClasses,
+				TestOnly:                                true,
+				ResourcesDirectRefs:                     testResourcesDirectRefs,
+				ResourcesRuntimeDep:                     testResourcesRuntimeDep,
 			})
 			testHelperRule = res.Gen[len(res.Gen)-1]
 			if cfg.TestMode() == "suite" {
@@ -528,6 +538,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 			for _, tf := range testJavaFiles.SortedSlice() {
 				separateJavaTestReasons := separateTestJavaFiles[tf]
 				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), tf, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, nil, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
+				attachDefaultImportSamePackageClasses(&res, testJavaDefaultImportSamePackageClasses)
 			}
 
 		case "suite":
@@ -569,6 +580,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 					testHelperJavaFiles.Len() > 0,
 					&res,
 				)
+				attachDefaultImportSamePackageClasses(&res, testJavaDefaultImportSamePackageClasses)
 				suite = res.Gen[len(res.Gen)-1]
 				// Record the helper classes on the suite rule so the provider graph can
 				// register its "<suite>-test-lib" helper library. The resolver consults this
@@ -607,6 +619,7 @@ func (l *javaLang) GenerateRules(args language.GenerateArgs) (res language.Gener
 				}
 				separateJavaTestReasons := separateTestJavaFiles[src]
 				l.generateJavaTest(args.File, args.Rel, cfg.MavenRepositoryName(), src, aggregateAtRoot, testJavaImportsWithHelpers, testJavaImportedClassesWithHelpers, annotationProcessorClasses, testHelperDep, separateJavaTestReasons.wrapper, separateJavaTestReasons.attributes, &res)
+				attachDefaultImportSamePackageClasses(&res, testJavaDefaultImportSamePackageClasses)
 			}
 		}
 	}
@@ -959,17 +972,24 @@ func (l *javaLang) emitPlannedSourceLibraries(args language.GenerateArgs, cfg *j
 		}
 		imports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 		importedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+		defaultImportSamePackageClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 		exports := sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 		externalExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+		defaultImportSamePackageExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 		ownClasses := sorted_set.NewSortedSetFn(unit.DeclaredClasses(), types.ClassNameLess)
 		annotationProcessors := coarseAnnotationProcessors.Clone()
 		for _, facts := range unit.Facts() {
 			declared := sorted_set.NewSortedSetFn(facts.DeclaredClasses(), types.ClassNameLess)
+			localOuter := declaredOuterClassNames(declared)
 			addNonLocalImportsAndExports(imports, importedClasses, exports, externalExportedClasses,
 				sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
 				sorted_set.NewSortedSetFn(facts.ImportedPackages(), types.PackageNameLess),
 				sorted_set.NewSortedSetFn(facts.ExportedClasses(), types.ClassNameLess),
-				facts.PackageName(), declaredOuterClassNames(declared))
+				facts.PackageName(), localOuter)
+			addClassesFilteringOutOwnPackage(defaultImportSamePackageClasses,
+				facts.DefaultImportSamePackageClasses(), facts.PackageName(), localOuter)
+			addClassesFilteringOutOwnPackage(defaultImportSamePackageExportedClasses,
+				facts.DefaultImportSamePackageExportedClasses(), facts.PackageName(), localOuter)
 			for _, filename := range facts.Files() {
 				if strings.HasSuffix(filename, ".java") {
 					file := javaFile{pathRelativeToBazelWorkspaceRoot: filename, pkg: facts.PackageName()}
@@ -984,6 +1004,10 @@ func (l *javaLang) emitPlannedSourceLibraries(args language.GenerateArgs, cfg *j
 		packages := sorted_set.NewSortedSetFn(unit.Packages(), types.PackageNameLess)
 		imports, importedClasses = filterImportsInModule(imports, importedClasses, packages, ownClasses)
 		exports, externalExportedClasses = filterNamespaceClassesInModule(exports, externalExportedClasses, packages, ownClasses)
+		_, defaultImportSamePackageClasses = filterNamespaceClassesInModule(
+			sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess), defaultImportSamePackageClasses, packages, ownClasses)
+		_, defaultImportSamePackageExportedClasses = filterNamespaceClassesInModule(
+			sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess), defaultImportSamePackageExportedClasses, packages, ownClasses)
 		if cfg.ModuleGranularity() != "scc" {
 			exports = exports.Filter(func(pkg types.PackageName) bool { return !packages.Contains(pkg) })
 		}
@@ -997,28 +1021,30 @@ func (l *javaLang) emitPlannedSourceLibraries(args language.GenerateArgs, cfg *j
 		}
 		// Preserve the existing resource attachment to every aggregate library.
 		l.generateJavaLibrary(generateJavaLibraryArgs{
-			File:                    args.File,
-			Kinds:                   classifierFor(args.Config),
-			Rel:                     args.Rel,
-			LibraryKind:             kind,
-			Result:                  res,
-			Config:                  cfg,
-			Name:                    name,
-			Srcs:                    unit.Files(),
-			SourceSet:               unit.SourceSet(),
-			ComponentID:             provider.ComponentID(plan.Root() + ":" + string(unit.SourceSet())),
-			SourceFacts:             unit.Facts(),
-			ResourcesDirectRefs:     resourcesDirectRefs,
-			ResourcesRuntimeDep:     resourcesRuntimeDep,
-			Packages:                packages,
-			Imports:                 imports,
-			ImportedClasses:         importedClasses,
-			Exports:                 exports,
-			ExportedClasses:         ownClasses,
-			ExternalExportedClasses: externalExportedClasses,
-			AnnotationProcessors:    annotationProcessors,
-			TestOnly:                cfg.TestOnly() || unit.SourceSet() == supportSourceSet,
-			Dependencies:            dependencies[unit.ID()],
+			File:                                    args.File,
+			Kinds:                                   classifierFor(args.Config),
+			Rel:                                     args.Rel,
+			LibraryKind:                             kind,
+			Result:                                  res,
+			Config:                                  cfg,
+			Name:                                    name,
+			Srcs:                                    unit.Files(),
+			SourceSet:                               unit.SourceSet(),
+			ComponentID:                             provider.ComponentID(plan.Root() + ":" + string(unit.SourceSet())),
+			SourceFacts:                             unit.Facts(),
+			ResourcesDirectRefs:                     resourcesDirectRefs,
+			ResourcesRuntimeDep:                     resourcesRuntimeDep,
+			Packages:                                packages,
+			Imports:                                 imports,
+			ImportedClasses:                         importedClasses,
+			DefaultImportSamePackageClasses:         defaultImportSamePackageClasses,
+			Exports:                                 exports,
+			ExportedClasses:                         ownClasses,
+			ExternalExportedClasses:                 externalExportedClasses,
+			DefaultImportSamePackageExportedClasses: defaultImportSamePackageExportedClasses,
+			AnnotationProcessors:                    annotationProcessors,
+			TestOnly:                                cfg.TestOnly() || unit.SourceSet() == supportSourceSet,
+			Dependencies:                            dependencies[unit.ID()],
 		})
 		if !cfg.TestOnly() && unit.SourceSet() == productionSourceSet && cfg.ModuleGranularity() != "package" {
 			productionLibraries = append(productionLibraries, res.Gen[len(res.Gen)-1])
@@ -1260,6 +1286,33 @@ func declaredOuterClassNames(classes *sorted_set.SortedSet[types.ClassName]) map
 	return names
 }
 
+func addClassesFilteringOutOwnPackage(toClasses *sorted_set.SortedSet[types.ClassName], from []types.ClassName, ownPackage types.PackageName, localOuterClassNames map[string]struct{}) {
+	for _, candidate := range from {
+		if ownPackage == candidate.PackageName() {
+			if _, ok := localOuterClassNames[candidate.BareOuterClassName()]; ok {
+				continue
+			}
+		}
+		if candidate.PackageName().Name == "" {
+			continue
+		}
+		toClasses.Add(candidate)
+	}
+}
+
+func attachDefaultImportSamePackageClasses(res *language.GenerateResult, candidates *sorted_set.SortedSet[types.ClassName]) {
+	if candidates == nil || candidates.Len() == 0 {
+		return
+	}
+	if len(res.Imports) == 0 {
+		return
+	}
+	if input, ok := res.Imports[len(res.Imports)-1].(types.ResolveInput); ok {
+		input.DefaultImportSamePackageClasses = candidates
+		res.Imports[len(res.Imports)-1] = input
+	}
+}
+
 func addFilteringOutOwnPackage(to *sorted_set.SortedSet[types.PackageName], toClasses *sorted_set.SortedSet[types.ClassName], from *sorted_set.SortedSet[types.ClassName], ownPackage types.PackageName, localOuterClassNames map[string]struct{}) {
 	for _, fromPackage := range from.SortedSlice() {
 		if ownPackage == fromPackage.PackageName() {
@@ -1332,7 +1385,7 @@ func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFil
 		annotationClassNames := make(map[string]struct{})
 		// We attribute annotations on inner classes as if they apply to the outer class, so we need to strip inner class names when comparing.
 		for class, metadataForClass := range perClassMetadata {
-			className, err := types.ParseClassName(class)
+			className, err := types.ParseClassNameInPackage(class, file.ClassName().PackageName())
 			if err != nil {
 				log.Warn().Err(err).Str("class-name", class).Msg("Failed to parse class name which was seen to have an annotation")
 				continue
@@ -1536,22 +1589,24 @@ type generateJavaLibraryArgs struct {
 	// ResourcesDirectRefs reference pkg_files targets as the resources attr (module mode).
 	ResourcesDirectRefs []string
 	// ResourcesRuntimeDep references a resources_lib target added to runtime_deps (package mode).
-	ResourcesRuntimeDep string
-	Packages            *sorted_set.SortedSet[types.PackageName]
-	Imports             *sorted_set.SortedSet[types.PackageName]
-	ImportedClasses     *sorted_set.SortedSet[types.ClassName]
-	Exports             *sorted_set.SortedSet[types.PackageName]
-	ExportedClasses     *sorted_set.SortedSet[types.ClassName]
+	ResourcesRuntimeDep             string
+	Packages                        *sorted_set.SortedSet[types.PackageName]
+	Imports                         *sorted_set.SortedSet[types.PackageName]
+	ImportedClasses                 *sorted_set.SortedSet[types.ClassName]
+	DefaultImportSamePackageClasses *sorted_set.SortedSet[types.ClassName]
+	Exports                         *sorted_set.SortedSet[types.PackageName]
+	ExportedClasses                 *sorted_set.SortedSet[types.ClassName]
 	// ExternalExportedClasses are classes from outside this rule named in its public
 	// API. They are advertised in the exports attr but deliberately not cached as
 	// classes this rule provides.
-	ExternalExportedClasses *sorted_set.SortedSet[types.ClassName]
-	AnnotationProcessors    *sorted_set.SortedSet[types.ClassName]
-	TestOnly                bool
-	Dependencies            []string
-	SourceSet               compilation.SourceSet
-	ComponentID             provider.ComponentID
-	SourceFacts             []compilation.SourceFacts
+	ExternalExportedClasses                 *sorted_set.SortedSet[types.ClassName]
+	DefaultImportSamePackageExportedClasses *sorted_set.SortedSet[types.ClassName]
+	AnnotationProcessors                    *sorted_set.SortedSet[types.ClassName]
+	TestOnly                                bool
+	Dependencies                            []string
+	SourceSet                               compilation.SourceSet
+	ComponentID                             provider.ComponentID
+	SourceFacts                             []compilation.SourceFacts
 }
 
 func (l *javaLang) obsoleteBuildFileWillBeEmpty(file *rule.File) bool {
@@ -1722,12 +1777,14 @@ func (l *javaLang) generateJavaLibrary(args generateJavaLibraryArgs) {
 	}
 
 	resolveInput := types.ResolveInput{
-		PackageNames:         args.Packages,
-		ImportedPackageNames: args.Imports,
-		ImportedClasses:      args.ImportedClasses,
-		ExportedPackageNames: args.Exports,
-		ExportedClassNames:   exportedClassNames,
-		AnnotationProcessors: args.AnnotationProcessors,
+		PackageNames:                            args.Packages,
+		ImportedPackageNames:                    args.Imports,
+		ImportedClasses:                         args.ImportedClasses,
+		ExportedPackageNames:                    args.Exports,
+		ExportedClassNames:                      exportedClassNames,
+		DefaultImportSamePackageClasses:         args.DefaultImportSamePackageClasses,
+		DefaultImportSamePackageExportedClasses: args.DefaultImportSamePackageExportedClasses,
+		AnnotationProcessors:                    args.AnnotationProcessors,
 	}
 	args.Result.Imports = append(args.Result.Imports, resolveInput)
 }
@@ -1788,11 +1845,11 @@ func javaFileClassesOwnMain(classes map[string]struct{}, main types.ClassName) b
 		if _, ok := classes[candidate]; ok {
 			return true
 		}
-		lastDot := strings.LastIndex(candidate, ".")
-		if lastDot < 0 || (packageName != "" && lastDot <= len(packageName)) {
+		lastSep := strings.LastIndexAny(candidate, ".$")
+		if lastSep < 0 || (packageName != "" && lastSep <= len(packageName)) {
 			return false
 		}
-		candidate = candidate[:lastDot]
+		candidate = candidate[:lastSep]
 	}
 }
 

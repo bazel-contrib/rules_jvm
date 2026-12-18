@@ -22,6 +22,7 @@ go_test(
     name = "compilation_test",
     size = "small",
     srcs = [
+        "planning_default_import_test.go",
         "planning_test.go",
         "resource_facts_test.go",
         "source_sets_test.go",

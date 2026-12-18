@@ -58,13 +58,17 @@ final class TypeNameResolver {
     if (imports.containsKey(firstSegment)) {
       return Optional.of(imports.get(firstSegment));
     }
+    // A multi-segment name with a lowercase leading segment is already package-qualified
+    // (for example "com.vendor.Widget"). Check this before excluded sets so an unrelated
+    // local type named "com" does not suppress package-qualified references, while uppercase
+    // local types like "LocalType.Inner" remain excluded below.
+    if (firstDot != -1 && !ClassNames.isLikelyClassNameInImportPath(firstSegment, true)) {
+      return Optional.of(typeName);
+    }
     for (Set<String> excluded : excludedSets) {
       if (excluded.contains(firstSegment)) {
         return Optional.empty();
       }
-    }
-    if (firstDot != -1 && !ClassNames.isLikelyClassNameInImportPath(firstSegment, true)) {
-      return Optional.of(typeName);
     }
     if (currentPackage == null || currentPackage.isEmpty()) {
       return Optional.empty();

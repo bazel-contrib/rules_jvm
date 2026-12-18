@@ -1640,6 +1640,99 @@ func TestResolveMavenWholePackageClassPrefersKotlinReflectionFunction(t *testing
 	}
 }
 
+func TestKotlinReflectStdlibAndSyntheticKFunctionResolution(t *testing.T) {
+	c, _, _ := testConfig(t)
+	javaLangImpl := &javaLang{mavenResolver: NewTestMavenResolver()}
+	jr := NewResolver(javaLangImpl)
+	ix := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jr })
+	pc := javaconfig.New(".")
+
+	kClass := mustParseResolveClass(t, "kotlin.reflect.KClass")
+	kFunction := mustParseResolveClass(t, "kotlin.reflect.KFunction3")
+	kClasses := mustParseResolveClass(t, "kotlin.reflect.full.KClasses")
+
+	t.Run("synthetic KFunction3 routes to kotlin-reflect", func(t *testing.T) {
+		r := rule.NewRule("kt_jvm_library", "consumer")
+		r.SetAttr("srcs", []string{"Consumer.kt"})
+		jr.populateAttr(
+			c, pc, r, "deps",
+			sorted_set.NewSortedSetFn([]types.PackageName{kClass.PackageName()}, types.PackageNameLess),
+			sorted_set.NewSortedSetFn([]types.ClassName{kClass, kFunction}, types.ClassNameLess),
+			ix, false, label.New("", "app", "consumer"), nil,
+		)
+		wantReflect := maven.LabelFromArtifact("maven", "org.jetbrains.kotlin:kotlin-reflect").String()
+		if gotDeps := r.AttrStrings("deps"); !reflect.DeepEqual(gotDeps, []string{wantReflect}) {
+			t.Fatalf("deps for KClass + KFunction3 = %v, want [%s]", gotDeps, wantReflect)
+		}
+		if javaLangImpl.hasHadErrors {
+			t.Fatal("expected no resolution errors for KClass + KFunction3")
+		}
+	})
+
+	t.Run("root kotlin.reflect.KClass stays implicit stdlib", func(t *testing.T) {
+		rStdlib := rule.NewRule("kt_jvm_library", "stdlib_only")
+		rStdlib.SetAttr("srcs", []string{"StdlibOnly.kt"})
+		jr.populateAttr(
+			c, pc, rStdlib, "deps",
+			sorted_set.NewSortedSetFn([]types.PackageName{kClass.PackageName()}, types.PackageNameLess),
+			sorted_set.NewSortedSetFn([]types.ClassName{kClass}, types.ClassNameLess),
+			ix, false, label.New("", "app", "stdlib_only"), nil,
+		)
+		if got := rStdlib.AttrStrings("deps"); len(got) != 0 {
+			t.Fatalf("deps for KClass alone = %v, want empty", got)
+		}
+	})
+
+	t.Run("kotlin.reflect.full is not implicit stdlib", func(t *testing.T) {
+		if jr.implicitProviderClass(true, label.New("", "app", "consumer"), "deps", kClasses) {
+			t.Fatal("expected kotlin.reflect.full.KClasses not to be implicit stdlib")
+		}
+	})
+}
+
+func mustParseResolveClass(t *testing.T, fqn string) types.ClassName {
+	t.Helper()
+	parsed, err := types.ParseClassName(fqn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *parsed
+}
+
+func TestUppercasePackageEnclosingAndOverrideResolution(t *testing.T) {
+	c, _, _ := testConfig(t)
+	wantWidget := label.New("", "vendor", "widget")
+	wantPkg := label.New("", "vendor", "api")
+
+	c.Repos = nil
+	c.Exts[languageName] = javaconfig.New(".")
+	// Class override on com.Example.api.Widget should match nested com.Example.api.Widget.Builder.
+	// Package override on com.Example.api should match com.Example.api.Helper.
+	widgetNested, err := types.ParseClassName("com.Example.api.Widget.Builder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperClass, err := types.ParseClassName("com.Example.api.Helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directives := []rule.Directive{
+		{Key: "resolve", Value: "java com.Example.api.Widget //vendor:widget"},
+		{Key: "resolve", Value: "java com.Example.api //vendor:api"},
+	}
+	// Apply resolve directives via standard Gazelle config override map.
+	resolveConfigurer := &resolve.Configurer{}
+	resolveConfigurer.Configure(c, "", &rule.File{Directives: directives})
+
+	if got, found := findClassRuleWithOverride(c, *widgetNested); !found || got != wantWidget {
+		t.Fatalf("findClassRuleWithOverride(%q) = (%s, %v), want (%s, true)", widgetNested.FullyQualifiedClassName(), got, found, wantWidget)
+	}
+	if got, found := findPackageRuleWithOverride(c, *helperClass); !found || got != wantPkg {
+		t.Fatalf("findPackageRuleWithOverride(%q) = (%s, %v), want (%s, true)", helperClass.FullyQualifiedClassName(), got, found, wantPkg)
+	}
+}
+
 func TestProtoSplitPackageClassResolution(t *testing.T) {
 	c, langs, _ := testConfig(t)
 
@@ -3304,4 +3397,152 @@ java_library(
 			t.Fatalf("collectExistingLabelAttr() = %v, want %v", got.SortedSlice(), want)
 		}
 	})
+}
+
+func TestDefaultImportSamePackageCandidateResolution(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := testConfig(t)
+	configs := c.Exts[languageName].(javaconfig.Configs)
+	configs["a"] = javaconfig.New(".")
+	configs["b"] = javaconfig.New(".")
+	javaLangImpl := &javaLang{mavenResolver: NewTestMavenResolver(), logger: zerolog.Nop()}
+	jr := NewResolver(javaLangImpl)
+
+	pkgP := types.NewPackageName("p")
+	pResult := types.NewClassName(pkgP, "Result")
+
+	// Case 1: Split-package target //a:result declares p.Result -> exact match binds deps & exports.
+	resultRule := rule.NewRule("kt_jvm_library", "result")
+	resultRule.SetPrivateAttr(packagesKey, []types.ResolvableJavaPackage{*types.NewResolvableJavaPackage(pkgP, false, false)})
+	resultRule.SetPrivateAttr(classesKey, []types.ClassName{pResult})
+
+	ixWithDecl := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jr })
+	ixWithDecl.AddRule(c, resultRule, &rule.File{Pkg: "a"})
+	ixWithDecl.Finish()
+
+	consumerWithDecl := rule.NewRule("kt_jvm_library", "echo")
+	consumerWithDecl.SetAttr("srcs", []string{"Echo.kt"})
+	jr.Resolve(c, ixWithDecl, nil, consumerWithDecl, types.ResolveInput{
+		PackageNames:                            sorted_set.NewSortedSetFn([]types.PackageName{pkgP}, types.PackageNameLess),
+		ImportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                         sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ExportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:                      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses:         sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		DefaultImportSamePackageExportedClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		AnnotationProcessors:                    sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "b", "echo"))
+
+	if got := consumerWithDecl.AttrStrings("deps"); !reflect.DeepEqual(got, []string{"//a:result"}) {
+		t.Fatalf("deps with split-package Result = %v, want [//a:result]", got)
+	}
+	if got := consumerWithDecl.AttrStrings("exports"); !reflect.DeepEqual(got, []string{"//a:result"}) {
+		t.Fatalf("exports with split-package Result = %v, want [//a:result]", got)
+	}
+	if javaLangImpl.hasHadErrors {
+		t.Fatal("unexpected resolver error when exact split-package Result exists")
+	}
+
+	// Case 2: Another target //a:other is in package p but does NOT declare p.Result ->
+	// must NOT fall back to whole-package resolution and must NOT report an unresolved error.
+	javaLangWithoutDecl := &javaLang{mavenResolver: NewTestMavenResolver(), logger: zerolog.Nop()}
+	jrWithoutDecl := NewResolver(javaLangWithoutDecl)
+	otherRule := rule.NewRule("kt_jvm_library", "other")
+	otherRule.SetPrivateAttr(packagesKey, []types.ResolvableJavaPackage{*types.NewResolvableJavaPackage(pkgP, false, false)})
+	otherRule.SetPrivateAttr(classesKey, []types.ClassName{types.NewClassName(pkgP, "Other")})
+
+	ixWithoutDecl := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jrWithoutDecl })
+	ixWithoutDecl.AddRule(c, otherRule, &rule.File{Pkg: "a"})
+	ixWithoutDecl.Finish()
+
+	consumerWithoutDecl := rule.NewRule("kt_jvm_library", "echo")
+	consumerWithoutDecl.SetAttr("srcs", []string{"Echo.kt"})
+	jrWithoutDecl.Resolve(c, ixWithoutDecl, nil, consumerWithoutDecl, types.ResolveInput{
+		PackageNames:                            sorted_set.NewSortedSetFn([]types.PackageName{pkgP}, types.PackageNameLess),
+		ImportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                         sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ExportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:                      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses:         sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		DefaultImportSamePackageExportedClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		AnnotationProcessors:                    sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "b", "echo"))
+
+	if got := consumerWithoutDecl.AttrStrings("deps"); len(got) != 0 {
+		t.Fatalf("deps without Result declaration = %v, want empty (no whole-package fallback)", got)
+	}
+	if got := consumerWithoutDecl.AttrStrings("exports"); len(got) != 0 {
+		t.Fatalf("exports without Result declaration = %v, want empty", got)
+	}
+	if javaLangWithoutDecl.hasHadErrors {
+		t.Fatal("unexpected resolver error when default-import candidate has no same-package declaration")
+	}
+}
+
+func TestResolveOverrideTakesPrecedenceOverJavaStdlib(t *testing.T) {
+	c, langs, configurers := testConfig(t)
+	file, err := rule.LoadData("BUILD.bazel", "", []byte(
+		"# gazelle:resolve java javax.xml.bind.JAXBContext //third_party:jaxb\n",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configurer := range configurers {
+		configurer.Configure(c, "", file)
+		configurer.Configure(c, "demo", file)
+	}
+	resolvers, extensions := InitTestResolversAndExtensions(langs)
+	lang := langs[1].(*javaLang)
+	lang.mavenResolver = NewTestMavenResolver()
+	ix := resolve.NewRuleIndex(resolvers.Resolver, extensions...)
+	ix.Finish()
+
+	jaxbClass := types.NewClassName(types.NewPackageName("javax.xml.bind"), "JAXBContext")
+	consumer := rule.NewRule("java_library", "consumer")
+	consumer.SetAttr("srcs", []string{"Consumer.java"})
+	lang.Resolver.Resolve(c, ix, nil, consumer, types.ResolveInput{
+		PackageNames:         sorted_set.NewSortedSetFn([]types.PackageName{types.NewPackageName("demo")}, types.PackageNameLess),
+		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{jaxbClass.PackageName()}, types.PackageNameLess),
+		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{jaxbClass}, types.ClassNameLess),
+		ExportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:   sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		AnnotationProcessors: sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "demo", "consumer"))
+
+	if got := consumer.AttrStrings("deps"); !reflect.DeepEqual(got, []string{"//third_party:jaxb"}) {
+		t.Fatalf("deps with stdlib class override = %v, want [//third_party:jaxb]", got)
+	}
+	if lang.hasHadErrors {
+		t.Fatal("unexpected resolver error when stdlib class override is configured")
+	}
+}
+
+func TestExportDependenciesHonorsDefaultImportClassOverride(t *testing.T) {
+	c, _, configurers := testConfig(t)
+	file, err := rule.LoadData("BUILD.bazel", "", []byte(
+		"# gazelle:resolve java p.Result //override:result\n",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configurer := range configurers {
+		configurer.Configure(c, "", file)
+	}
+	pkgP := types.NewPackageName("p")
+	pResult := types.NewClassName(pkgP, "Result")
+	pPair := types.NewClassName(pkgP, "Pair")
+
+	explicit, remaining := exportDependencies(c, label.New("", "b", "consumer"), nil, types.ResolveInput{
+		ImportedPackageNames:            sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                 sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult, pPair}, types.ClassNameLess),
+	})
+
+	if want := []label.Label{label.New("", "override", "result")}; !reflect.DeepEqual(explicit, want) {
+		t.Fatalf("explicit deps = %v, want %v", explicit, want)
+	}
+	if want := []types.ClassName{pPair}; !reflect.DeepEqual(remaining.DefaultImportSamePackageClasses.SortedSlice(), want) {
+		t.Fatalf("remaining default-import candidates = %v, want %v", remaining.DefaultImportSamePackageClasses.SortedSlice(), want)
+	}
 }

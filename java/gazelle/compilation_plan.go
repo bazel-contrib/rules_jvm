@@ -149,22 +149,17 @@ func hasUnoverriddenPlannedImport(c *config.Config, unit, dependency compilation
 		_, overridden := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: pkg.Name}, languageName)
 		return !overridden
 	}
+	matcher := plannedImportMatcher{
+		c:            c,
+		needsPackage: needsPackage,
+		knownClasses: knownClasses,
+		ownedClasses: ownedClasses,
+	}
 	for _, fact := range unit.Facts() {
 		namedPackages := make(map[types.PackageName]bool)
 		for _, imported := range fact.ImportedClasses() {
-			pkg := imported.PackageName()
-			namedPackages[pkg] = true
-			if !needsPackage(pkg) {
-				continue
-			}
-			if _, overridden := findClassRuleWithOverride(c, imported); overridden {
-				continue
-			}
-			name := imported.FullyQualifiedClassName()
-			if !knownClasses[name] {
-				name = imported.FullyQualifiedOuterClassName()
-			}
-			if ownedClasses[name] || !knownClasses[name] {
+			namedPackages[imported.PackageName()] = true
+			if matcher.matches(imported) {
 				return true
 			}
 		}
@@ -175,6 +170,46 @@ func hasUnoverriddenPlannedImport(c *config.Config, unit, dependency compilation
 		}
 	}
 	return false
+}
+
+type plannedImportMatcher struct {
+	c            *config.Config
+	needsPackage func(types.PackageName) bool
+	knownClasses map[string]bool
+	ownedClasses map[string]bool
+}
+
+func (m plannedImportMatcher) matches(imported types.ClassName) bool {
+	if !anyCandidatePackageMatches(imported, m.needsPackage) {
+		return false
+	}
+	if _, overridden := findClassRuleWithOverride(m.c, imported); overridden {
+		return false
+	}
+	name := resolveKnownEnclosingClassName(imported, m.knownClasses)
+	return m.ownedClasses[name] || !m.knownClasses[name]
+}
+
+func anyCandidatePackageMatches(imported types.ClassName, predicate func(types.PackageName) bool) bool {
+	for _, candidatePkg := range imported.CandidatePackageNames() {
+		if predicate(candidatePkg) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveKnownEnclosingClassName(imported types.ClassName, knownClasses map[string]bool) string {
+	name := imported.FullyQualifiedClassName()
+	if knownClasses[name] {
+		return name
+	}
+	for _, enclosing := range imported.EnclosingClassNames() {
+		if knownClasses[enclosing.FullyQualifiedClassName()] {
+			return enclosing.FullyQualifiedClassName()
+		}
+	}
+	return name
 }
 
 // Users maintain kept references, so they do not constrain planned names.
@@ -264,12 +299,13 @@ func exportDependencies(c *config.Config, from label.Label, planned []string, in
 	packages, classes := input.ImportedPackageNames, input.ImportedClasses
 	input.ImportedPackageNames = sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 	input.ImportedClasses = sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	input.DefaultImportSamePackageClasses = extractDefaultImportOverrides(c, input.DefaultImportSamePackageClasses, add)
 	namedPackages := make(map[types.PackageName]bool)
 	for _, class := range classes.SortedSlice() {
 		namedPackages[class.PackageName()] = true
 		if override, found := findClassRuleWithOverride(c, class); found {
 			add(override)
-		} else if override, found := resolve.FindRuleWithOverride(c, resolve.ImportSpec{Lang: languageName, Imp: class.PackageName().Name}, languageName); found {
+		} else if override, found := findPackageRuleWithOverride(c, class); found {
 			add(override)
 		} else {
 			input.ImportedClasses.Add(class)
@@ -286,4 +322,19 @@ func exportDependencies(c *config.Config, from label.Label, planned []string, in
 		}
 	}
 	return dependencies.SortedSlice(), input
+}
+
+func extractDefaultImportOverrides(c *config.Config, candidates *sorted_set.SortedSet[types.ClassName], add func(label.Label)) *sorted_set.SortedSet[types.ClassName] {
+	remaining := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	if candidates == nil {
+		return remaining
+	}
+	for _, class := range candidates.SortedSlice() {
+		if override, found := findClassRuleWithOverride(c, class); found {
+			add(override)
+		} else {
+			remaining.Add(class)
+		}
+	}
+	return remaining
 }

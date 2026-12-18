@@ -946,10 +946,14 @@ func (jr *Resolver) subtreeExportEdges(registry provider.Registry) ([]component.
 			}
 			for _, facts := range record.facts.sources {
 				directory := facts.Directory()
+				imported := sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess)
+				for _, candidate := range facts.DefaultImportSamePackageClasses() {
+					imported.Add(candidate)
+				}
 				pkg := &java.Package{
 					Name:                     facts.PackageName(),
 					InternalClasses:          sorted_set.NewSortedSetFn(facts.InternalClasses(), types.ClassNameLess),
-					ImportedClasses:          sorted_set.NewSortedSetFn(facts.ImportedClasses(), types.ClassNameLess),
+					ImportedClasses:          imported,
 					AmbiguousInternalClasses: sorted_set.NewSortedSetFn(facts.AmbiguousInternalClasses(), types.ClassNameLess),
 				}
 				if owner := ownerAt(directory, set); owner != label.NoLabel {
@@ -1198,8 +1202,9 @@ func (jr *Resolver) inferProviderDependencies(registry provider.Registry, from l
 
 func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registry, from label.Label, record providerRule, friendPackages *sorted_set.SortedSet[types.PackageName], includeResolveInput bool) ([]label.Label, map[label.Label]bool) {
 	input := types.ResolveInput{
-		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
-		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ImportedPackageNames:            sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                 sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses: sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
 	}
 	for _, source := range record.facts.sources {
 		for _, pkg := range source.ImportedPackages() {
@@ -1207,6 +1212,9 @@ func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registr
 		}
 		for _, class := range source.ImportedClasses() {
 			input.ImportedClasses.Add(class)
+		}
+		for _, candidate := range source.DefaultImportSamePackageClasses() {
+			input.DefaultImportSamePackageClasses.Add(candidate)
 		}
 	}
 	if includeResolveInput {
@@ -1221,6 +1229,11 @@ func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registr
 					input.ImportedClasses.Add(class)
 				}
 			}
+			if resolveInput.DefaultImportSamePackageClasses != nil {
+				for _, candidate := range resolveInput.DefaultImportSamePackageClasses.SortedSlice() {
+					input.DefaultImportSamePackageClasses.Add(candidate)
+				}
+			}
 		}
 	}
 	return jr.inferDependenciesForInput(registry, from, record, "deps", input, friendPackages)
@@ -1228,12 +1241,16 @@ func (jr *Resolver) inferRuleDependenciesWithOverrides(registry provider.Registr
 
 func (jr *Resolver) inferRuleExportDependenciesWithOverrides(registry provider.Registry, from label.Label, record providerRule, friendPackages *sorted_set.SortedSet[types.PackageName]) ([]label.Label, map[label.Label]bool) {
 	input := types.ResolveInput{
-		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
-		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ImportedPackageNames:            sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                 sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses: sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
 	}
 	for _, source := range record.facts.sources {
 		for _, class := range source.ExportedClasses() {
 			input.ImportedClasses.Add(class)
+		}
+		for _, candidate := range source.DefaultImportSamePackageExportedClasses() {
+			input.DefaultImportSamePackageClasses.Add(candidate)
 		}
 	}
 	if resolveInput, ok := record.rule.PrivateAttr(providerImportsKey).(types.ResolveInput); ok {
@@ -1247,8 +1264,13 @@ func (jr *Resolver) inferRuleExportDependenciesWithOverrides(registry provider.R
 				input.ImportedClasses.Add(class)
 			}
 		}
+		if resolveInput.DefaultImportSamePackageExportedClasses != nil {
+			for _, candidate := range resolveInput.DefaultImportSamePackageExportedClasses.SortedSlice() {
+				input.DefaultImportSamePackageClasses.Add(candidate)
+			}
+		}
 	}
-	if input.ImportedPackageNames.Len() == 0 && input.ImportedClasses.Len() == 0 {
+	if input.ImportedPackageNames.Len() == 0 && input.ImportedClasses.Len() == 0 && input.DefaultImportSamePackageClasses.Len() == 0 {
 		return nil, nil
 	}
 	return jr.inferDependenciesForInput(registry, from, record, "exports", input, friendPackages)
@@ -1376,8 +1398,12 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 					}
 				}
 			}
-			outer := types.NewClassName(class.PackageName(), class.BareOuterClassName())
-			owners = registry.ProvidersForClass(outer)
+			for _, enclosing := range class.EnclosingClassNames() {
+				owners = registry.ProvidersForClass(enclosing)
+				if len(owners) > 0 {
+					break
+				}
+			}
 		}
 		if len(owners) == 0 {
 			// Package neighbours are a fallback only after Maven ownership misses.
@@ -1393,10 +1419,22 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 					}
 				}
 			}
-			owners = registry.ProvidersForPackage(class.PackageName())
+			for _, candidatePkg := range class.CandidatePackageNames() {
+				owners = registry.ProvidersForPackage(candidatePkg)
+				if len(owners) > 0 {
+					break
+				}
+			}
 			fromPackageFallback = true
 		}
 		addOwner(owners, class.PackageName(), !fromPackageFallback)
+	}
+	if input.DefaultImportSamePackageClasses != nil {
+		for _, candidate := range input.DefaultImportSamePackageClasses.SortedSlice() {
+			if owners := registry.ProvidersForClass(candidate); len(owners) > 0 {
+				addOwner(owners, candidate.PackageName(), true)
+			}
+		}
 	}
 	for _, pkg := range input.ImportedPackageNames.SortedSlice() {
 		if !namedPackages[pkg] {

@@ -89,6 +89,15 @@ message Package {
   // Whether the parsed files declare any Kotlin `internal` symbol at any nesting depth
   // (including constructors, members, property accessors, and nested types).
   bool has_internal_declarations = 11;
+
+  // Candidate same-package classes whose simple name collides with a Kotlin default import
+  // (e.g. `Result`, `Duration`). Downstream resolution binds these only when an exact
+  // class declaration exists in another target, never falling back to whole-package lookup
+  // or reporting an error when absent.
+  repeated string default_import_same_package_classes = 12;
+
+  // Subset of default_import_same_package_classes appearing in public API signatures.
+  repeated string default_import_same_package_exported_classes = 13;
 }
 
 message PerClassMetadata {

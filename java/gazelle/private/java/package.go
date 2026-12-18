@@ -9,13 +9,15 @@ import (
 type Package struct {
 	Name types.PackageName
 
-	ImportedClasses                        *sorted_set.SortedSet[types.ClassName]
-	ExportedClasses                        *sorted_set.SortedSet[types.ClassName]
-	InternalClasses                        *sorted_set.SortedSet[types.ClassName]
-	DeclaredClasses                        *sorted_set.SortedSet[types.ClassName]
-	ImportedPackagesWithoutSpecificClasses *sorted_set.SortedSet[types.PackageName]
-	WildcardImports                        *sorted_set.SortedSet[string]
-	Mains                                  *sorted_set.SortedSet[types.ClassName]
+	ImportedClasses                         *sorted_set.SortedSet[types.ClassName]
+	ExportedClasses                         *sorted_set.SortedSet[types.ClassName]
+	DefaultImportSamePackageClasses         *sorted_set.SortedSet[types.ClassName]
+	DefaultImportSamePackageExportedClasses *sorted_set.SortedSet[types.ClassName]
+	InternalClasses                         *sorted_set.SortedSet[types.ClassName]
+	DeclaredClasses                         *sorted_set.SortedSet[types.ClassName]
+	ImportedPackagesWithoutSpecificClasses  *sorted_set.SortedSet[types.PackageName]
+	WildcardImports                         *sorted_set.SortedSet[string]
+	Mains                                   *sorted_set.SortedSet[types.ClassName]
 
 	AmbiguousInternalClasses *sorted_set.SortedSet[types.ClassName]
 	HasInternalDeclarations  bool

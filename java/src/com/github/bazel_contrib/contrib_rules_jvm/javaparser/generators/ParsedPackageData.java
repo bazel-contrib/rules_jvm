@@ -23,6 +23,16 @@ public class ParsedPackageData {
   final Set<String> exportedTypes = new TreeSet<>();
 
   /**
+   * Unimported bare Kotlin references whose simple names match a default import (e.g. {@code
+   * Result} -> {@code p.Result}). Gazelle binds these only when an exact same-package declaration
+   * exists across split-package targets.
+   */
+  final Set<String> defaultImportSamePackageTypes = new TreeSet<>();
+
+  /** Subset of {@link #defaultImportSamePackageTypes} that appear in exported type positions. */
+  final Set<String> defaultImportSamePackageExportedTypes = new TreeSet<>();
+
+  /**
    * The fully qualified names of top-level {@code internal} declarations in this package. Keyed as
    * an importer would record them (e.g. {@code a.b.foo} for a function), so a depender's imported
    * classes can be matched against them to detect cross-package {@code internal} coupling.
@@ -82,6 +92,8 @@ public class ParsedPackageData {
     usedPackagesWithoutSpecificTypes.addAll(other.usedPackagesWithoutSpecificTypes);
     wildcardImports.addAll(other.wildcardImports);
     exportedTypes.addAll(other.exportedTypes);
+    defaultImportSamePackageTypes.addAll(other.defaultImportSamePackageTypes);
+    defaultImportSamePackageExportedTypes.addAll(other.defaultImportSamePackageExportedTypes);
     internalTypes.addAll(other.internalTypes);
     ambiguousInternalTypes.addAll(other.ambiguousInternalTypes);
     hasInternalDeclarations |= other.hasInternalDeclarations;
