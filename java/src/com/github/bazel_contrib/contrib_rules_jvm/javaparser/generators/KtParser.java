@@ -5,12 +5,16 @@ import static com.github.bazel_contrib.contrib_rules_jvm.javaparser.generators.C
 
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.util.Disposer;
-import com.intellij.openapi.vfs.VirtualFile;
-import com.intellij.openapi.vfs.VirtualFileManager;
+import com.intellij.openapi.util.text.StringUtilRt;
 import com.intellij.psi.PsiElement;
-import com.intellij.psi.PsiManager;
+import com.intellij.psi.PsiFileFactory;
 import com.intellij.psi.util.PsiTreeUtil;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -28,6 +32,7 @@ import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
 import org.jetbrains.kotlin.config.CommonConfigurationKeys;
 import org.jetbrains.kotlin.config.CompilerConfiguration;
+import org.jetbrains.kotlin.idea.KotlinFileType;
 import org.jetbrains.kotlin.lexer.KtTokens;
 import org.jetbrains.kotlin.name.FqName;
 import org.jetbrains.kotlin.name.FqNamesUtilKt;
@@ -86,8 +91,7 @@ public class KtParser implements AutoCloseable {
   private final KotlinCoreEnvironment env =
       KotlinCoreEnvironment.createForProduction(
           disposable, compilerConf, EnvironmentConfigFiles.JVM_CONFIG_FILES);
-  private final VirtualFileManager vfm = VirtualFileManager.getInstance();
-  private final PsiManager psiManager = PsiManager.getInstance(env.getProject());
+  private final PsiFileFactory psiFileFactory = PsiFileFactory.getInstance(env.getProject());
   private boolean closed;
 
   public ParsedPackageData parseClasses(List<Path> files) {
@@ -96,14 +100,9 @@ public class KtParser implements AutoCloseable {
     }
     ParsedPackageData data = new ParsedPackageData();
     Set<String> publicTypes = new TreeSet<>();
-    List<VirtualFile> virtualFiles =
-        files.stream().map(f -> vfm.findFileByNioPath(f)).collect(Collectors.toUnmodifiableList());
 
-    for (VirtualFile virtualFile : virtualFiles) {
-      if (virtualFile == null) {
-        throw new IllegalArgumentException("File not found: " + files.get(0));
-      }
-      KtFile ktFile = (KtFile) psiManager.findFile(virtualFile);
+    for (Path file : files) {
+      KtFile ktFile = parseFile(file);
 
       logger.debug("ktFile: {}", ktFile);
       logger.debug("name: {}", ktFile.getName());
@@ -129,6 +128,26 @@ public class KtParser implements AutoCloseable {
     data.ambiguousInternalTypes.addAll(data.internalTypes);
     data.ambiguousInternalTypes.retainAll(publicTypes);
     return data;
+  }
+
+  // Parse fresh contents from disk rather than PsiManager/VFS so edited files never return stale
+  // PSI when KtParser is reused across requests.
+  private KtFile parseFile(Path file) {
+    String content;
+    try {
+      content = Files.readString(file, StandardCharsets.UTF_8);
+    } catch (NoSuchFileException ex) {
+      throw new IllegalArgumentException("File not found: " + file, ex);
+    } catch (IOException ex) {
+      throw new UncheckedIOException("Failed to read Kotlin file: " + file, ex);
+    }
+    if (content.startsWith("\uFEFF")) {
+      content = content.substring(1);
+    }
+    String normalized = StringUtilRt.convertLineSeparators(content);
+    Path fileName = file.getFileName();
+    String name = fileName != null ? fileName.toString() : file.toString();
+    return (KtFile) psiFileFactory.createFileFromText(name, KotlinFileType.INSTANCE, normalized);
   }
 
   @Override

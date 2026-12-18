@@ -17,14 +17,24 @@ import com.gazelle.java.javaparser.v0.ParseJavaPackagesRequest;
 import com.gazelle.java.javaparser.v0.ParseJavaPackagesResponse;
 import com.gazelle.java.javaparser.v0.ParsePackageRequest;
 import io.grpc.stub.StreamObserver;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -125,6 +135,116 @@ class GrpcServerTest {
     assertThrows(
         java.io.IOException.class,
         () -> GrpcServer.parserIdentity(List.of(workspace), "runtime-v1"));
+  }
+
+  @Test
+  void manifestOnlyLauncherJarsAreExcludedFromCacheIdentity(@TempDir Path workspace)
+      throws Exception {
+    Path depA = workspace.resolve("a.jar");
+    Path depB = workspace.resolve("b.jar");
+    writeClassJar(depA, null, "A.class");
+    writeClassJar(depB, null, "B.class");
+
+    Path launcher1 = workspace.resolve("launcher-1.jar");
+    Path launcher2 = workspace.resolve("launcher-2.jar");
+    writeLauncherJar(launcher1, "a.jar b.jar", Instant.ofEpochSecond(1_700_000_000L));
+    writeLauncherJar(launcher2, "a.jar b.jar", Instant.ofEpochSecond(1_800_000_000L));
+
+    List<Path> first = GrpcServer.resolveClasspathFiles(launcher1.toString());
+    List<Path> second = GrpcServer.resolveClasspathFiles(launcher2.toString());
+    assertEquals(
+        List.of(depA.toAbsolutePath().normalize(), depB.toAbsolutePath().normalize()), first);
+    assertEquals(first, second);
+    assertEquals(
+        GrpcServer.parserIdentity(first, "runtime-v1"),
+        GrpcServer.parserIdentity(second, "runtime-v1"));
+
+    Path reordered = workspace.resolve("launcher-reordered.jar");
+    writeLauncherJar(reordered, "b.jar a.jar", Instant.ofEpochSecond(1_900_000_000L));
+    List<Path> reorderedFiles = GrpcServer.resolveClasspathFiles(reordered.toString());
+    assertEquals(
+        List.of(depB.toAbsolutePath().normalize(), depA.toAbsolutePath().normalize()),
+        reorderedFiles);
+    assertNotEquals(
+        GrpcServer.parserIdentity(first, "runtime-v1"),
+        GrpcServer.parserIdentity(reorderedFiles, "runtime-v1"));
+
+    Path withClasses = workspace.resolve("with-classes.jar");
+    writeClassJar(withClasses, "b.jar", "Main.class");
+    assertEquals(
+        List.of(withClasses.toAbsolutePath().normalize(), depB.toAbsolutePath().normalize()),
+        GrpcServer.resolveClasspathFiles(withClasses.toString()));
+
+    Path cycle1 = workspace.resolve("cycle1.jar");
+    Path cycle2 = workspace.resolve("cycle2.jar");
+    writeLauncherJar(cycle1, "cycle2.jar a.jar", Instant.EPOCH);
+    writeLauncherJar(cycle2, "cycle1.jar", Instant.EPOCH);
+    assertEquals(
+        List.of(depA.toAbsolutePath().normalize()),
+        GrpcServer.resolveClasspathFiles(cycle1 + File.pathSeparator + cycle2));
+  }
+
+  @Test
+  void reusedKotlinParserReflectsEditedSourceFiles(@TempDir Path workspace) throws Exception {
+    Path kotlinFile = workspace.resolve("Example.kt");
+    Files.writeString(
+        kotlinFile, "package example\nimport external.First\nclass Example(val value: First)");
+    TimeoutHandler timeout = new TimeoutHandler(0);
+    try (var service = new GrpcServer.GrpcService(workspace, timeout)) {
+      var request = ParsePackageRequest.newBuilder().addFiles("Example.kt").build();
+      var first = new RecordingObserver<Package>();
+      service.parsePackage(request, first);
+      assertTrue(first.completed);
+      assertEquals(List.of("external.First"), first.value.getImportedClassesList());
+
+      Files.writeString(
+          kotlinFile, "package example\nimport external.Second\nclass Example(val value: Second)");
+      var second = new RecordingObserver<Package>();
+      service.parsePackage(request, second);
+      assertTrue(second.completed);
+      assertEquals(List.of("external.Second"), second.value.getImportedClassesList());
+    } finally {
+      timeout.cancelOutstandingAndStopScheduling();
+    }
+  }
+
+  private static void writeLauncherJar(Path jarPath, String classPathAttr, Instant timestamp)
+      throws IOException {
+    Manifest manifest = manifestWithClassPath(classPathAttr);
+    try (var out = new JarOutputStream(Files.newOutputStream(jarPath))) {
+      writeManifestEntry(out, manifest, timestamp);
+    }
+  }
+
+  private static void writeClassJar(Path jarPath, String classPathAttr, String entryName)
+      throws IOException {
+    Manifest manifest = manifestWithClassPath(classPathAttr);
+    try (var out = new JarOutputStream(Files.newOutputStream(jarPath))) {
+      writeManifestEntry(out, manifest, Instant.EPOCH);
+      JarEntry entry = new JarEntry(entryName);
+      entry.setLastModifiedTime(FileTime.from(Instant.EPOCH));
+      out.putNextEntry(entry);
+      out.write(entryName.getBytes(StandardCharsets.UTF_8));
+      out.closeEntry();
+    }
+  }
+
+  private static Manifest manifestWithClassPath(String classPathAttr) {
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+    if (classPathAttr != null) {
+      manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, classPathAttr);
+    }
+    return manifest;
+  }
+
+  private static void writeManifestEntry(JarOutputStream out, Manifest manifest, Instant timestamp)
+      throws IOException {
+    JarEntry manifestEntry = new JarEntry(JarFile.MANIFEST_NAME);
+    manifestEntry.setLastModifiedTime(FileTime.from(timestamp));
+    out.putNextEntry(manifestEntry);
+    manifest.write(out);
+    out.closeEntry();
   }
 
   @Test
