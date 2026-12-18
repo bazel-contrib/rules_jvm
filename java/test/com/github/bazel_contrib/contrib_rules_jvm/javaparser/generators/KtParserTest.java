@@ -580,7 +580,7 @@ public class KtParserTest {
   }
 
   @Test
-  public void exportsConstructorPropertyTypesWithoutExportingParameterTypes(@TempDir Path root)
+  public void exportsVisibleConstructorAndFunctionParameterTypes(@TempDir Path root)
       throws IOException {
     Path source = root.resolve("Config.kt");
     Files.writeString(
@@ -588,19 +588,44 @@ public class KtParserTest {
         "package example\n"
             + "import external.Masked\n"
             + "import external.MutableValue\n"
-            + "import external.Hidden\n"
+            + "import external.StoredInput\n"
             + "import external.Input\n"
+            + "import external.SecondaryInput\n"
+            + "import external.MethodInput\n"
+            + "import external.PrivateInput\n"
+            + "import external.LocalClassInput\n"
             + "class Config(\n"
             + "  val password: Masked?,\n"
             + "  var value: MutableValue,\n"
-            + "  private val hidden: Hidden,\n"
+            + "  private val stored: StoredInput,\n"
             + "  input: Input,\n"
-            + ")\n");
+            + ") {\n"
+            + "  constructor(input: SecondaryInput) : this(null, TODO(), TODO(), TODO())\n"
+            + "  fun call(input: List<MethodInput>) {}\n"
+            + "  private fun hidden(input: PrivateInput) {}\n"
+            + "}\n"
+            + "class Hidden constructor() {\n"
+            + "  private constructor(input: PrivateInput) : this()\n"
+            + "}\n"
+            + "fun makeLocal() {\n"
+            + "  class Local {\n"
+            + "    fun call(input: LocalClassInput) {}\n"
+            + "  }\n"
+            + "}\n");
 
     ParsedPackageData data = parser.parseClasses(List.of(source));
 
-    assertEquals(Set.of("external.Masked", "external.MutableValue"), data.exportedTypes);
-    assertTrue(data.usedTypes.containsAll(Set.of("external.Hidden", "external.Input")));
+    assertEquals(
+        Set.of(
+            "external.Input",
+            "external.Masked",
+            "external.MethodInput",
+            "external.MutableValue",
+            "external.SecondaryInput",
+            "external.StoredInput"),
+        data.exportedTypes);
+    assertTrue(
+        data.usedTypes.containsAll(Set.of("external.PrivateInput", "external.LocalClassInput")));
   }
 
   @Test

@@ -40,6 +40,7 @@ import org.jetbrains.kotlin.psi.KtCallExpression;
 import org.jetbrains.kotlin.psi.KtClass;
 import org.jetbrains.kotlin.psi.KtClassBody;
 import org.jetbrains.kotlin.psi.KtClassOrObject;
+import org.jetbrains.kotlin.psi.KtConstructor;
 import org.jetbrains.kotlin.psi.KtDeclaration;
 import org.jetbrains.kotlin.psi.KtDestructuringDeclarationEntry;
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression;
@@ -567,16 +568,26 @@ public class KtParser implements AutoCloseable {
 
     @Override
     public void visitPrimaryConstructor(KtPrimaryConstructor constructor) {
-      recordMethodAnnotations(constructor, CONSTRUCTOR_NAME);
-      recordInternalDeclaration(constructor);
+      recordConstructor(constructor);
       super.visitPrimaryConstructor(constructor);
     }
 
     @Override
     public void visitSecondaryConstructor(KtSecondaryConstructor constructor) {
+      recordConstructor(constructor);
+      super.visitSecondaryConstructor(constructor);
+    }
+
+    private void recordConstructor(KtConstructor<?> constructor) {
       recordMethodAnnotations(constructor, CONSTRUCTOR_NAME);
       recordInternalDeclaration(constructor);
-      super.visitSecondaryConstructor(constructor);
+      if (!isVisible() || constructor.hasModifier(KtTokens.PRIVATE_KEYWORD)) {
+        return;
+      }
+      if (!constructor.getContainingClassOrObject().isLocal()) {
+        // A constructor's parameter is part of its signature even when its property is private.
+        addExportedParameterTypes(constructor.getValueParameters());
+      }
     }
 
     @Override
@@ -670,6 +681,10 @@ public class KtParser implements AutoCloseable {
 
       recordTopLevelVisibility(function, packageQualifiedName(function));
       recordDeclaredType(function, packageQualifiedName(function, function.getName()));
+      KtClassOrObject owner = PsiTreeUtil.getParentOfType(function, KtClassOrObject.class);
+      if (owner == null || !owner.isLocal()) {
+        addExportedParameterTypes(function.getValueParameters());
+      }
 
       // Check if this is a componentN() function for destructuring
       boolean isComponentFunction =
@@ -1120,6 +1135,15 @@ public class KtParser implements AutoCloseable {
                   addExportedTypeIfNeeded(typeReference);
                 }
               });
+    }
+
+    private void addExportedParameterTypes(List<KtParameter> parameters) {
+      for (KtParameter parameter : parameters) {
+        KtTypeReference typeReference = parameter.getTypeReference();
+        if (typeReference != null) {
+          addExportedTypeIfNeeded(typeReference);
+        }
+      }
     }
 
     private void addExportedTypeIfNeeded(KtTypeReference theType) {
