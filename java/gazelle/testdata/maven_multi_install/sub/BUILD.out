@@ -1,0 +1,2 @@
+# gazelle:java_maven_install_file sub/maven_sub_install.json
+# gazelle:java_maven_repository_name maven_sub

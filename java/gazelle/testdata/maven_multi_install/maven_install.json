@@ -1,0 +1,13 @@
+{
+  "version": "2",
+  "artifacts": {
+    "org.eclipse.jetty:jetty-server": {
+      "version": "11.0.24"
+    }
+  },
+  "packages": {
+    "org.eclipse.jetty:jetty-server": [
+      "org.eclipse.jetty.server"
+    ]
+  }
+}

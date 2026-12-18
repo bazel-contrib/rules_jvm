@@ -16,6 +16,7 @@ go_library(
         "generate.go",
         "kind_classifier.go",
         "lang.go",
+        "maven_resolvers.go",
         "provider_candidates.go",
         "provider_facts.go",
         "provider_graph.go",
@@ -191,6 +192,7 @@ go_test(
         "resolve_test.go",
         "source_classification_test.go",
         "source_set_resources_test.go",
+        "subtree_maven_resolvers_test.go",
     ],
     embed = [":gazelle"],
     deps = [

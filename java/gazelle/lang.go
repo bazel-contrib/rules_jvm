@@ -30,6 +30,11 @@ type javaLang struct {
 	javaLogLevel  string
 	mavenResolver maven.Resolver
 
+	// mavenResolver serves the first Maven install configured. mavenResolvers
+	// serves the others, so subtrees can set their own java_maven_install_file.
+	firstMavenInstall *mavenInstall
+	mavenResolvers    map[mavenInstall]maven.Resolver
+
 	// Gazelle visits children before aggregate roots, which select their own facts.
 	sourceFacts map[string]compilation.SourceFacts
 

@@ -41,11 +41,12 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 		}
 	}
 
+	mavenResolver := jr.lang.mavenResolverFor(pc)
 	nested := class.FullyQualifiedClassName() != class.FullyQualifiedOuterClassName()
-	if len(input) == 0 && jr.lang.mavenResolver != nil && !java.IsStdlib(class.PackageName()) {
+	if len(input) == 0 && mavenResolver != nil && !java.IsStdlib(class.PackageName()) {
 		// ResolveClass may have already fallen back to an enclosing class. Only
 		// an exact lookup can establish stronger evidence for a nested import.
-		if exact, ok := jr.lang.mavenResolver.(maven.ExactClassResolver); ok {
+		if exact, ok := mavenResolver.(maven.ExactClassResolver); ok {
 			owner, err := exact.ResolveExactClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
 			if err != nil {
 				return candidates.Selection{}, err
@@ -54,7 +55,7 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 				input = append(input, candidates.Candidate{Match: resolve.FindResult{Label: owner}, Evidence: candidates.Exact})
 			}
 		} else if !nested {
-			owner, err := jr.lang.mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+			owner, err := mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
 			if err != nil {
 				return candidates.Selection{}, err
 			}
@@ -72,8 +73,8 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 				input = append(input, candidates.Candidate{Match: match, Evidence: candidates.EnclosingClass})
 			}
 		}
-		if len(input) == 0 && jr.lang.mavenResolver != nil && !java.IsStdlib(class.PackageName()) {
-			owner, err := jr.lang.mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+		if len(input) == 0 && mavenResolver != nil && !java.IsStdlib(class.PackageName()) {
+			owner, err := mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
 			if err != nil {
 				return candidates.Selection{}, err
 			}
@@ -90,7 +91,7 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 				input = append(input, candidates.Candidate{Match: resolve.FindResult{Label: runfilesLabel}, Evidence: candidates.Package})
 			}
 		}
-		if len(input) == 0 && jr.lang.mavenResolver != nil {
+		if len(input) == 0 && mavenResolver != nil {
 			owner, err := jr.resolveMavenWholePackageClass(pc, class)
 			if err != nil {
 				return candidates.Selection{}, err
