@@ -7,7 +7,9 @@ java_library(
         "ClasspathParser.java",
         "GrpcServer.java",
         "JavaIdentifier.java",
+        "KtBatchSummary.java",
         "KtParser.java",
+        "KtPsiSupport.java",
         "LifecycleService.java",
         "Main.java",
         "ParsedPackageData.java",
@@ -19,6 +21,7 @@ java_library(
     # fail on [rawtypes] and [this-escape] warnings in this parser code.
     javacopts = ["-Xlint:none"],
     visibility = ["//java/test/com/github/bazel_contrib/contrib_rules_jvm/javaparser:__subpackages__"],
+    exports = ["@contrib_rules_jvm_deps//:org_jetbrains_kotlin_kotlin_compiler"],
     runtime_deps = [
         "@contrib_rules_jvm_deps//:io_grpc_grpc_netty",  #keep
         "@contrib_rules_jvm_deps//:org_slf4j_slf4j_simple",  #keep
