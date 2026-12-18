@@ -8,6 +8,6 @@ kt_jvm_library(
         "j/J.java",
         "k/K.kt",
     ],
-    module_name = "src_main_java_com_example",
+    module_name = "src_main_java_com_example",  # gazelle:generated module_name
     visibility = ["//:__subpackages__"],
 )

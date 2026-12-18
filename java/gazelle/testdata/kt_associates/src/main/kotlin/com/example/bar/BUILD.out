@@ -1,0 +1,21 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+java_export(
+    name = "bar",
+    maven_coordinates = "com.example:bar:0.1",
+    exports = [":bar-sources"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+kt_jvm_library(
+    name = "bar-sources",
+    srcs = ["Bar.kt"],
+    module_name = "bar",  # gazelle:generated module_name
+    visibility = [
+        "//src/main/kotlin/com/example/bar:__pkg__",
+        "//src/test/kotlin/com/example/bar:__pkg__",
+    ],
+)

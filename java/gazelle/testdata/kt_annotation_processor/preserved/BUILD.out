@@ -1,0 +1,12 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+kt_jvm_library(
+    name = "preserved",
+    srcs = ["Model.kt"],
+    plugins = [
+        "//tools:other_plugin",
+        "//tools:moshi_ksp",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = ["@maven//:com_squareup_moshi_moshi"],
+)

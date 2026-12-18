@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -112,6 +111,8 @@ type Resolver struct {
 	providerPublications         map[bool]map[label.Label][]label.Label
 	providersBySourcesetRoot     map[string][]label.Label
 	kotlinPublicationDeps        map[label.Label]string
+	kotlinModules                map[label.Label]kotlinModuleInfo
+	kotlinModuleIterations       int
 	kotlinConsumers              map[label.Label]providerRule
 	loadFixerTables              map[loadFixerCacheKey]loadFixerTable
 	inferredProviderDependencies map[label.Label][]label.Label
@@ -163,6 +164,18 @@ func (jr *Resolver) Imports(c *config.Config, r *rule.Rule, f *rule.File) []reso
 	kinds := classifierFor(c)
 	isProvider := kinds.hasRole(r.Kind(), roleJvmLibrary) || kinds.hasRole(r.Kind(), roleTestSuite)
 	lbl := label.New("", f.Pkg, r.Name())
+	// Explicit friendship is independent of source-set layout and JVM package.
+	// Capture it before resolution mutates associates; unkept inferred friends
+	// must still pass the automatic source-set checks.
+	kept, _ := keptKotlinAssociates(r)
+	for _, raw := range slices.Concat(kept, r.AttrStrings("kotlin_associates")) {
+		friend, err := label.Parse(raw)
+		if err != nil {
+			continue
+		}
+		friend = normalizeLabelPreference(friend, c.RepoName, lbl)
+		jr.kotlinFriendVisibility[friend] = appendLabelOnce(jr.kotlinFriendVisibility[friend], label.New("", f.Pkg, "__pkg__"))
+	}
 	if isProvider {
 		jr.recordProviderRule(c, r, f)
 	}
@@ -323,72 +336,7 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 	}
 
 	jr.populatePluginsAttr(c, ix, resolveInput, packageConfig, from, isTestRule, r)
-}
-
-func isTestOrFixtureSourceSet(pc *javaconfig.Config) bool {
-	if pc == nil || pc.SourcesetRoot() == "" {
-		return false
-	}
-	base := path.Base(path.Clean(pc.SourcesetRoot()))
-	return base == "test" || base == "testFixtures"
-}
-
-func isTestOrFixtureRole(pc *javaconfig.Config, r *rule.Rule, isTestRule bool) bool {
-	if isTestRule {
-		return true
-	}
-	if isTestOrFixtureSourceSet(pc) {
-		return true
-	}
-	if facts, ok := r.PrivateAttr(providerFactsKey).(generatedProviderFacts); ok {
-		return facts.sourceSet == testSourceSet || facts.sourceSet == supportSourceSet
-	}
-	return false
-}
-
-func (jr *Resolver) populateAssociatesAttr(c *config.Config, ix *resolve.RuleIndex, resolveInput types.ResolveInput, r *rule.Rule, isTestRule bool, from label.Label) {
-	if !ruleHasKotlinSources(r) {
-		return
-	}
-	if !isTestRule {
-		jr.populateProductionAssociatesAttr(c, r, from)
-		return
-	}
-
-	associates := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
-	for _, pkg := range resolveInput.PackageNames.SortedSlice() {
-		mainSpec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(pkg, false, false).String()}
-		matches := ix.FindRulesByImportWithConfig(c, mainSpec, languageName)
-		if len(matches) == 1 && matches[0].Label != from {
-			associates.Add(simplifyLabel(c.RepoName, matches[0].Label, from))
-		}
-	}
-	if associates.Len() == 0 {
-		return
-	}
-
-	asStrings := make([]string, 0, associates.Len())
-	associateSet := make(map[string]bool, associates.Len())
-	for _, a := range associates.SortedSlice() {
-		s := a.String()
-		asStrings = append(asStrings, s)
-		associateSet[s] = true
-	}
-	r.SetAttr("associates", asStrings)
-
-	if deps := r.AttrStrings("deps"); len(deps) > 0 {
-		kept := make([]string, 0, len(deps))
-		for _, d := range deps {
-			if !associateSet[d] {
-				kept = append(kept, d)
-			}
-		}
-		if len(kept) == 0 {
-			r.DelAttr("deps")
-		} else {
-			r.SetAttr("deps", kept)
-		}
-	}
+	excludeKotlinAssociatesFromDeps(c, r, from)
 }
 
 func (jr *Resolver) configWithoutPublishedArtifact(pc *javaconfig.Config, from label.Label) *javaconfig.Config {

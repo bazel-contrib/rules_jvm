@@ -103,6 +103,157 @@ custom_kotlin_export(name = "kotlin")
 	require.Equal(t, "java_export", generatedLibraryKind(aliased, "example", "java_library", kinds))
 }
 
+func TestSourceFreeSubtreeExportIsGenerated(t *testing.T) {
+	for _, convention := range []string{"{dirname}", "lib_{dirname}"} {
+		t.Run(convention, func(t *testing.T) {
+			l, c, cfg := configuredAggregateForTest(t, "package")
+			require.NoError(t, cfg.SetLibraryNamingConvention(convention))
+			name := cfg.MapLibraryName("module")
+			f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`java_export(name = "`+name+`", maven_coordinates = "example:module:1", runtime_deps = ["@manifests//:client"])`))
+			require.NoError(t, err)
+			res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+			require.Len(t, res.Gen, 1, "source-free exports still need dependency resolution")
+			require.Equal(t, "java_export", res.Gen[0].Kind())
+			require.Equal(t, name, res.Gen[0].Name())
+			require.Equal(t, []string{"@manifests//:client"}, res.Gen[0].AttrStrings("runtime_deps"))
+			require.Len(t, res.Imports, 1)
+		})
+	}
+}
+
+func TestSourceFreeSubtreeExportPreservesRuntimeExpressions(t *testing.T) {
+	l, c, _ := configuredAggregateForTest(t, "package")
+	f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`java_export(name = "module", runtime_deps = select({"//:enabled": ["@manifests//:client"], "//conditions:default": []}))`))
+	require.NoError(t, err)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+	require.Len(t, res.Gen, 1)
+	require.Equal(t, bzl.FormatString(f.Rules[0].Attr("runtime_deps")), bzl.FormatString(res.Gen[0].Attr("runtime_deps")))
+}
+
+func TestSourceFreeSubtreeExportPreservesWrapperVisibilityDefault(t *testing.T) {
+	l, c, _ := configuredAggregateForTest(t, "package")
+	f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`kt_jvm_export(name = "module")`))
+	require.NoError(t, err)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+	require.Len(t, res.Gen, 1)
+	require.Nil(t, res.Gen[0].Attr("visibility"), "an omitted attribute must retain the wrapper's default")
+}
+
+func TestSourceFreeSubtreeExportInheritsTestOnly(t *testing.T) {
+	l, c, cfg := configuredAggregateForTest(t, "package")
+	cfg.SetTestOnly(true)
+	f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`java_export(name = "module")`))
+	require.NoError(t, err)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+	require.Len(t, res.Gen, 1)
+	require.True(t, ruleIsTestOnly(res.Gen[0]), "aggregate must share its support libraries' source set")
+}
+
+func TestModuleCleanupRemovesObsoleteSplitCompiler(t *testing.T) {
+	l, c, _ := configuredAggregateForTest(t, "module")
+	f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`
+java_export(name = "module")
+java_library(name = "module-sources", srcs = ["Deleted.java"])
+`))
+	require.NoError(t, err)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+	require.Len(t, res.Empty, 1)
+	require.Equal(t, "module-sources", res.Empty[0].Name())
+}
+
+func TestSplitKotlinCompilerModuleNamesTrackArtifactChanges(t *testing.T) {
+	for _, granularity := range []string{"package", "module"} {
+		for _, kind := range []string{"java_export", "kt_jvm_export"} {
+			t.Run(granularity+"/"+kind, func(t *testing.T) {
+				l, c, _ := configuredAggregateForTest(t, granularity)
+				require.NoError(t, os.WriteFile(filepath.Join(c.RepoRoot, "module/Root.kt"), []byte("package example\nclass Root"), 0644))
+				f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(kind+`(name = "module", srcs = ["Root.kt"], maven_coordinates = "example:first:1")`))
+				require.NoError(t, err)
+				for _, artifact := range []string{"first", "second"} {
+					for _, r := range f.Rules {
+						if r.Name() == "module" {
+							r.SetAttr("maven_coordinates", "example:"+artifact+":1")
+						}
+					}
+					res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f, RegularFiles: []string{"Root.kt"}})
+					for _, r := range res.Gen {
+						if r.Name() == "module-sources" {
+							require.Equal(t, artifact, r.AttrString("module_name"))
+							require.True(t, generatedModuleName(r), "inferred compiler inputs must remain managed")
+						}
+					}
+					for _, phase := range []merger.Phase{merger.PreResolve, merger.PostResolve} {
+						merger.MergeFile(f, res.Empty, res.Gen, phase, l.Kinds(), nil)
+					}
+					f, err = rule.LoadData(f.Path, f.Pkg, f.Format())
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func TestGeneratedCompilerModuleNameAllowsInferredKotlinFriends(t *testing.T) {
+	c := config.New()
+	pc := javaconfig.New(".")
+	require.NoError(t, pc.SetModuleGranularity("scc"))
+	c.Exts[languageName] = javaconfig.Configs{"module": pc}
+	l := NewLanguage().(*javaLang)
+	l.kotlinLibraries["//module:base"] = true
+	f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`
+kt_jvm_library(
+    name = "module-sources",
+    srcs = ["Root.kt"],
+    deps = [":base"],
+    module_name = "module", # gazelle:generated module_name
+)
+`))
+	require.NoError(t, err)
+	r := f.Rules[0]
+	retained, err := rule.LoadData(f.Path, f.Pkg, f.Format())
+	require.NoError(t, err)
+	merger.MergeFile(retained, nil, []*rule.Rule{r}, merger.PreResolve, l.Kinds(), nil)
+	l.Resolver.populateAssociatesAttr(c, nil, types.ResolveInput{}, r, false, label.New("", "module", r.Name()))
+	excludeKotlinAssociatesFromDeps(c, r, label.New("", "module", r.Name()))
+	require.Equal(t, []string{":base"}, r.AttrStrings("associates"))
+	require.Nil(t, r.Attr("module_name"), "friends supply the compiler's module identity")
+	merger.MergeFile(retained, nil, []*rule.Rule{r}, merger.PostResolve, l.Kinds(), nil)
+	require.Equal(t, []string{":base"}, retained.Rules[0].AttrStrings("associates"))
+	require.Nil(t, retained.Rules[0].Attr("module_name"), "BUILD emission must remove the fallback when friends supply the identity")
+}
+
+func TestKotlinTestSuiteFriendsReplaceGeneratedModuleName(t *testing.T) {
+	retained, err := rule.LoadData("tests/BUILD.bazel", "tests", []byte(`
+java_test_suite(
+    name = "tests",
+    srcs = ["ExampleTest.kt"],
+    module_name = "tests", # gazelle:generated module_name
+)
+`))
+	require.NoError(t, err)
+	resolved := rule.NewRule("java_test_suite", "tests")
+	resolved.SetAttr("srcs", []string{"ExampleTest.kt"})
+	resolved.SetAttr("associates", []string{"//module:library"})
+	merger.MergeFile(retained, nil, []*rule.Rule{resolved}, merger.PostResolve, NewLanguage().Kinds(), nil)
+	require.Equal(t, []string{"//module:library"}, retained.Rules[0].AttrStrings("associates"))
+	require.Nil(t, retained.Rules[0].Attr("module_name"), "rules_kotlin rejects module_name alongside associates")
+}
+
+func TestKotlinTestSuiteRegenerationPreservesExplicitModuleName(t *testing.T) {
+	l, c, cfg := configuredAggregateForTest(t, "package")
+	rel := "module/src/test/kotlin/example"
+	require.NoError(t, os.MkdirAll(filepath.Join(c.RepoRoot, rel), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(c.RepoRoot, rel, "ExampleTest.kt"), []byte("package example\nclass ExampleTest"), 0644))
+	c.Exts[languageName].(javaconfig.Configs)[rel] = cfg.NewChild()
+	f, err := rule.LoadData(rel+"/BUILD.bazel", rel, []byte(`java_test_suite(name = "example", srcs = ["ExampleTest.kt"], module_name = "custom")`))
+	require.NoError(t, err)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, rel), Rel: rel, File: f, RegularFiles: []string{"ExampleTest.kt"}})
+	for _, phase := range []merger.Phase{merger.PreResolve, merger.PostResolve} {
+		merger.MergeFile(f, res.Empty, res.Gen, phase, l.Kinds(), nil)
+	}
+	require.Equal(t, "custom", f.Rules[0].AttrString("module_name"))
+}
+
 func TestSccCleanupRetainsRegeneratedLibraries(t *testing.T) {
 	f, err := rule.LoadData("BUILD.bazel", "", []byte(`
 kt_jvm_library(name = "live", srcs = ["Live.kt"], associates = [":dependency"])
@@ -131,7 +282,6 @@ func configuredAggregateForTest(t *testing.T, granularity string) (*javaLang, *c
 	cfg.SetGenerateBinary(false)
 	c.Exts[languageName].(javaconfig.Configs)["module"] = cfg
 	l.Configure(c, "module", nil)
-	t.Cleanup(l.parser.ServerManager().Shutdown)
 	return l, c, cfg
 }
 
@@ -2023,4 +2173,119 @@ java_library(name = "production", srcs = ["production/Main.java"], testonly = Tr
 			require.True(t, ruleIsTestOnly(r), "run %d: %s lost testonly", run, r.Name())
 		}
 	}
+}
+
+func TestFileModeHelperExportTraversalHonoursResolveOverrides(t *testing.T) {
+	l, c, cfg := configuredAggregateForTest(t, "scc")
+	require.NoError(t, cfg.SetTestMode("file"))
+	cfg.SetResolveToJavaExports(true)
+	provided := types.NewClassName(types.NewPackageName("shared"), "Provided")
+	recordAggregatePackageForTest(t, l, c, "module/provider", cfg.NewChild(), &java.Package{
+		Name: provided.PackageName(), Files: sorted_set.NewSortedSet([]string{"Provided.java"}),
+		DeclaredClasses: sorted_set.NewSortedSetFn([]types.ClassName{provided}, types.ClassNameLess),
+	})
+	recordAggregatePackageForTest(t, l, c, "module/test", cfg.NewChild(), &java.Package{
+		Name: types.NewPackageName("tests"), TestPackage: true, Files: sorted_set.NewSortedSet([]string{"Helper.java"}),
+		ImportedClasses: sorted_set.NewSortedSetFn([]types.ClassName{provided}, types.ClassNameLess),
+	})
+	file, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`
+# gazelle:resolve java shared.Provided //replacement:provider
+java_export(name = "published", exports = [":module"])
+`))
+	require.NoError(t, err)
+	new(resolve.Configurer).Configure(c, "module", file)
+	res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: file})
+	jr := l.Resolver
+	jr.Imports(c, file.Rules[0], file)
+	for _, r := range res.Gen {
+		jr.Imports(c, r, file)
+	}
+	jr.ensureProviders(c)
+	_, found := jr.components.BoundaryForMember(label.New("", "module", "provider"))
+	require.False(t, found, "overridden workspace provider became a helper export dependency")
+}
+
+func TestSubtreeExportEmitsJavaExportUnlessKept(t *testing.T) {
+	t.Run("source-less aggregate transitions to java_export", func(t *testing.T) {
+		l, c, _ := configuredAggregateForTest(t, "package")
+		f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`kt_jvm_export(name = "module", maven_coordinates = "example:module:1")`))
+		require.NoError(t, err)
+		res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+		require.Len(t, res.Gen, 1)
+		require.Equal(t, "java_export", res.Gen[0].Kind())
+		require.Equal(t, "java_export", f.Rules[0].Kind())
+	})
+
+	t.Run("split Kotlin root sources transition aggregate to java_export", func(t *testing.T) {
+		l, c, _ := configuredAggregateForTest(t, "package")
+		require.NoError(t, os.WriteFile(filepath.Join(c.RepoRoot, "module/Root.kt"), []byte("package example\nclass Root"), 0644))
+		f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`kt_jvm_export(name = "module", srcs = ["Root.kt"], maven_coordinates = "example:module:1")`))
+		require.NoError(t, err)
+		res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f, RegularFiles: []string{"Root.kt"}})
+		kinds := make(map[string]string)
+		for _, r := range res.Gen {
+			kinds[r.Name()] = r.Kind()
+		}
+		require.Equal(t, map[string]string{
+			"module":         "java_export",
+			"module-sources": "kt_jvm_library",
+		}, kinds)
+		for _, phase := range []merger.Phase{merger.PreResolve, merger.PostResolve} {
+			merger.MergeFile(f, res.Empty, res.Gen, phase, l.Kinds(), nil)
+		}
+		f.Sync()
+		merged := make(map[string]string)
+		for _, r := range f.Rules {
+			merged[r.Name()] = r.Kind()
+		}
+		require.Equal(t, map[string]string{
+			"module":         "java_export",
+			"module-sources": "kt_jvm_library",
+		}, merged)
+	})
+
+	t.Run("kept kt_jvm_export stays kt_jvm_export", func(t *testing.T) {
+		l, c, _ := configuredAggregateForTest(t, "package")
+		f, err := rule.LoadData("module/BUILD.bazel", "module", []byte("# keep\nkt_jvm_export(name = \"module\", maven_coordinates = \"example:module:1\")\n"))
+		require.NoError(t, err)
+		res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+		require.Empty(t, res.Gen)
+		require.Equal(t, "kt_jvm_export", f.Rules[0].Kind())
+	})
+
+	t.Run("non-subtree source-bearing export emits kt_jvm_export", func(t *testing.T) {
+		l, c, cfg := configuredAggregateForTest(t, "scc")
+		c.KindMap = map[string]config.MappedKind{
+			"kt_jvm_export": {FromKind: "kt_jvm_export", KindName: "custom_kt_jvm_export", KindLoad: "//libs:rules.bzl"},
+		}
+		recordAggregatePackageForTest(t, l, c, "module/slice", cfg.NewChild(), &java.Package{
+			Name:  types.NewPackageName("slice"),
+			Files: sorted_set.NewSortedSet([]string{"Slice.kt"}),
+		})
+		f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`java_export(name = "slice", maven_coordinates = "example:slice:1")`))
+		require.NoError(t, err)
+		res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+		require.Len(t, res.Gen, 1)
+		require.Equal(t, "kt_jvm_export", res.Gen[0].Kind())
+		require.Equal(t, []string{"slice/Slice.kt"}, res.Gen[0].AttrStrings("srcs"))
+		require.Equal(t, "custom_kt_jvm_export", f.Rules[0].Kind())
+	})
+
+	t.Run("sourceless subtree export aggregate stamps provider metadata on early return", func(t *testing.T) {
+		l, c, _ := configuredAggregateForTest(t, "package")
+		f, err := rule.LoadData("module/BUILD.bazel", "module", []byte(`load("@rules_jvm_external//:kt_defs.bzl", "kt_jvm_export")
+kt_jvm_export(name = "module", maven_coordinates = "example:module:1")
+`))
+		require.NoError(t, err)
+		res := l.GenerateRules(language.GenerateArgs{Config: c, Dir: filepath.Join(c.RepoRoot, "module"), Rel: "module", File: f})
+		require.Len(t, res.Gen, 1)
+		aggregate := res.Gen[0]
+		require.Equal(t, "java_export", aggregate.Kind())
+		facts, ok := aggregate.PrivateAttr(providerFactsKey).(generatedProviderFacts)
+		require.True(t, ok, "deferred subtree aggregate must carry providerFactsKey")
+		require.Equal(t, "java_export", facts.kind)
+		require.Equal(t, productionSourceSet, facts.sourceSet)
+		_, ok = aggregate.PrivateAttr(providerImportsKey).(types.ResolveInput)
+		require.True(t, ok, "deferred subtree aggregate must carry providerImportsKey")
+	})
 }

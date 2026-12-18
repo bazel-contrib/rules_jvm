@@ -682,6 +682,7 @@ func packageMetadata(names ...string) *pb.Package {
 		ImportedPackagesWithoutSpecificClasses: append([]string(nil), values...),
 		ExportedClasses:                        append([]string(nil), values...),
 		InternalClasses:                        append([]string(nil), values...),
+		AmbiguousInternalClasses:               append([]string(nil), values...),
 		DeclaredClasses:                        append([]string(nil), values...),
 		Mains:                                  append([]string(nil), values...),
 		PerClassMetadata: map[string]*pb.PerClassMetadata{
@@ -778,4 +779,27 @@ func (c *prefetchTestClient) ParseJavaPackages(_ context.Context, request *pb.Pa
 		}
 	}
 	return response, nil
+}
+
+func TestMergePackageMetadataOrsHasInternalDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b bool
+		want bool
+	}{
+		{"neither", false, false, false},
+		{"left only", true, false, true},
+		{"right only", false, true, true},
+		{"both", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := mergePackageMetadata(
+				&pb.Package{Name: "example", HasInternalDeclarations: tc.a},
+				&pb.Package{Name: "example", HasInternalDeclarations: tc.b},
+			)
+			if got := merged.GetHasInternalDeclarations(); got != tc.want {
+				t.Errorf("GetHasInternalDeclarations() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

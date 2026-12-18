@@ -1,0 +1,8 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+
+# gazelle:java_module_granularity scc
+
+java_export(
+    name = "telemetry",
+    maven_coordinates = "example:telemetry:1",
+)

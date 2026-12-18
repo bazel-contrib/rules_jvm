@@ -1,0 +1,19 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+
+# gazelle:java_module_granularity scc
+
+kt_jvm_library(
+    name = "a",
+    srcs = ["a/Model.kt"],
+    module_name = "scc",  # gazelle:generated module_name
+    plugins = ["//tools:moshi_ksp"],
+    visibility = ["//:__subpackages__"],
+    deps = ["@maven//:com_squareup_moshi_moshi"],
+)
+
+kt_jvm_library(
+    name = "b",
+    srcs = ["b/Plain.kt"],
+    module_name = "scc",  # gazelle:generated module_name
+    visibility = ["//:__subpackages__"],
+)

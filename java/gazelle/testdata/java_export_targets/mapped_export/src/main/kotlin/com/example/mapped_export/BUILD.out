@@ -1,0 +1,33 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
+load("//libs/bazel/jvm:rules.bzl", "custom_java_export", "custom_kt_jvm_export")
+
+# gazelle:java_module_granularity scc
+# gazelle:map_kind java_export custom_java_export //libs/bazel/jvm:rules.bzl
+# gazelle:map_kind kt_jvm_export custom_kt_jvm_export //libs/bazel/jvm:rules.bzl
+
+custom_java_export(
+    name = "mapped_export",
+    maven_coordinates = "com.example:mapped_export:0.1",
+    exports = [":mapped_export-sources"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+custom_kt_jvm_export(
+    name = "slice",
+    srcs = ["slice/MappedSlice.kt"],
+    maven_coordinates = "com.example:mapped_slice:0.1",
+    module_name = "mapped_slice",  # gazelle:generated module_name
+    visibility = ["//:__subpackages__"],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
+kt_jvm_library(
+    name = "mapped_export-sources",
+    srcs = ["MappedExport.kt"],
+    module_name = "mapped_export_src_main_kotlin_com_example_mapped_export",  # gazelle:generated module_name
+    visibility = ["//mapped_export/src/main/kotlin/com/example/mapped_export:__pkg__"],
+)

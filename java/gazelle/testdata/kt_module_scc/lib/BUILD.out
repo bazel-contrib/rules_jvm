@@ -1,13 +1,29 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
 load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_library")
 
 # gazelle:jvm_kotlin_enabled true
 # gazelle:java_module_granularity scc
 
+java_export(
+    name = "lib",
+    maven_coordinates = "com.example:lib:0.1",
+    exports = [
+        ":base",
+        ":cyclea",
+        ":secret",
+        ":solo",
+        ":user",
+    ],
+    runtime_deps = [
+        "@maven//:org_jetbrains_kotlin_kotlin_stdlib",  # gazelle:generated kotlin_stdlib
+    ],
+)
+
 kt_jvm_library(
     name = "base",
     srcs = ["base/Base.kt"],
-    module_name = "lib",
-    visibility = ["//:__subpackages__"],
+    module_name = "lib",  # gazelle:generated module_name
+    visibility = ["//lib:__pkg__"],
 )
 
 kt_jvm_library(
@@ -16,8 +32,8 @@ kt_jvm_library(
         "cyclea/CycleA.kt",
         "cycleb/CycleB.kt",
     ],
-    module_name = "lib",
-    visibility = ["//:__subpackages__"],
+    module_name = "lib",  # gazelle:generated module_name
+    visibility = ["//lib:__pkg__"],
 )
 
 kt_jvm_library(
@@ -26,20 +42,20 @@ kt_jvm_library(
         "secret/Secret.kt",
         "secretuser/SecretUser.kt",
     ],
-    module_name = "lib",
-    visibility = ["//:__subpackages__"],
+    module_name = "lib",  # gazelle:generated module_name
+    visibility = ["//lib:__pkg__"],
 )
 
 kt_jvm_library(
     name = "solo",
     srcs = ["solo/Solo.kt"],
-    module_name = "lib",
-    visibility = ["//:__subpackages__"],
+    module_name = "lib",  # gazelle:generated module_name
+    visibility = ["//lib:__pkg__"],
 )
 
 kt_jvm_library(
     name = "user",
     srcs = ["user/User.kt"],
     associates = [":base"],
-    visibility = ["//:__subpackages__"],
+    visibility = ["//lib:__pkg__"],
 )

@@ -1,0 +1,6 @@
+load("@rules_jvm_external//:kt_defs.bzl", "kt_jvm_export")
+
+kt_jvm_export(
+    name = "bar",
+    maven_coordinates = "com.example:bar:0.1",
+)

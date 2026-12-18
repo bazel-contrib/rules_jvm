@@ -1,0 +1,9 @@
+load("@rules_kotlin//kotlin:jvm.bzl", "kt_jvm_test")
+
+kt_jvm_test(
+    name = "BarTest",
+    srcs = ["BarTest.kt"],
+    associates = ["//src/main/kotlin/com/example/bar:bar-sources"],
+    test_class = "com.example.bar.BarTest",
+    deps = ["//src/main/kotlin/com/example/bar:bar-lib"],
+)

@@ -7,4 +7,3 @@ kt_jvm_library(
     srcs = ["Greeter.kt"],
     visibility = ["//:__subpackages__"],
 )
-

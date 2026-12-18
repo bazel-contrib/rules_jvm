@@ -29,7 +29,29 @@ func (jr *Resolver) projectImportProviders(c *config.Config, pc *javaconfig.Conf
 	for _, result := range results {
 		owner := normalizeLabelPreference(result.Label, repoName, from)
 		key := owner.String()
-		if owner.Repo == "" && jr.lang.kotlinLibraries[key] && jr.isProductionProvider(owner) && friendPackages.Contains(importedPackage) {
+		compiler, supported := jr.lang.kotlinAssociateLabel(owner)
+		if jr.components == nil {
+			supported = supported && friendPackages.Contains(importedPackage)
+		}
+		if supported && jr.components != nil {
+			p, _ := jr.components.Provider(compiler)
+			supported = slices.Contains(jr.kotlinFriendVisibility[compiler], label.New("", from.Pkg, "__pkg__")) &&
+				crossPackageSiblingKotlinFriend(pc, configFor(c, compiler.Pkg))
+			for _, pkg := range p.Packages() {
+				if friendPackages.Contains(pkg) {
+					supported = true
+					break
+				}
+			}
+		}
+		// Package overlap is insufficient across modules. Use the same sibling
+		// source-set filter as automatic associate selection before bypassing a
+		// publication in favour of its compiler for standard test/fixture roots.
+		if supported && isTestOrFixtureSourceSet(pc) {
+			configs := c.Exts[languageName].(javaconfig.Configs)
+			supported = kotlinFriendSourcesetsMatch(configs, pc, from.Pkg, compiler)
+		}
+		if owner.Repo == "" && jr.lang.kotlinLibraries[key] && jr.isProductionProvider(owner) && supported {
 			projected = append(projected, result)
 		} else {
 			projected = append(projected, jr.tryResolvingToJavaExport([]resolve.FindResult{result}, repoName, from)...)
@@ -426,6 +448,14 @@ func (jr *Resolver) providerVisibility(from label.Label) *sorted_set.SortedSet[l
 		// Kotlin tests in the same JVM package access the compiler through associates.
 		for _, pkg := range compiler.Packages() {
 			for _, visibilityLabel := range jr.kotlinTestPackages[pkg] {
+				c := jr.configs[visibilityLabel.Pkg]
+				var configs javaconfig.Configs
+				if c != nil {
+					configs, _ = c.Exts[languageName].(javaconfig.Configs)
+				}
+				if !kotlinFriendSourcesetsMatch(configs, configFor(c, visibilityLabel.Pkg), visibilityLabel.Pkg, from) {
+					continue
+				}
 				visibility.Add(visibilityLabel)
 			}
 		}
