@@ -1,0 +1,8 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "service",
+    srcs = ["Service.java"],
+    visibility = ["//:__subpackages__"],
+    deps = ["@maven//:org_eclipse_jetty_jetty_server"],
+)

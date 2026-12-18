@@ -670,7 +670,7 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 		if len(owners) == 0 {
 			// Exact Maven ownership pre-empts an enclosing workspace class.
 			if pc != nil {
-				if exact, ok := jr.lang.mavenResolver.(maven.ExactClassResolver); ok {
+				if exact, ok := jr.lang.mavenResolverFor(pc).(maven.ExactClassResolver); ok {
 					owner, err := exact.ResolveExactClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
 					if err == nil && owner != label.NoLabel {
 						continue
@@ -682,14 +682,16 @@ func (jr *Resolver) inferDependenciesForInput(registry provider.Registry, from l
 		}
 		if len(owners) == 0 {
 			// Package neighbours are a fallback only after Maven ownership misses.
-			if pc != nil && jr.lang.mavenResolver != nil {
-				mavenOwner, err := jr.lang.mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
-				if err != nil || mavenOwner != label.NoLabel {
-					continue
-				}
-				mavenOwner, err = jr.resolveMavenWholePackageClass(pc, class)
-				if err != nil || mavenOwner != label.NoLabel {
-					continue
+			if pc != nil {
+				if mavenResolver := jr.lang.mavenResolverFor(pc); mavenResolver != nil {
+					mavenOwner, err := mavenResolver.ResolveClass(class, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
+					if err != nil || mavenOwner != label.NoLabel {
+						continue
+					}
+					mavenOwner, err = jr.resolveMavenWholePackageClass(pc, class)
+					if err != nil || mavenOwner != label.NoLabel {
+						continue
+					}
 				}
 			}
 			owners = registry.ProvidersForPackage(class.PackageName())

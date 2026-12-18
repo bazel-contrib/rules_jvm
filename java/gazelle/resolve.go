@@ -429,7 +429,7 @@ func isTestRuleKind(c *config.Config, packageConfig *javaconfig.Config, kind str
 // ownership still choose the root; the Maven graph can only supplement a root
 // that normal resolution actually selected.
 func (jr *Resolver) addMavenCompileCompanions(c *config.Config, pc *javaconfig.Config, r *rule.Rule, resolveInput types.ResolveInput, from label.Label) {
-	compileResolver, ok := jr.lang.mavenResolver.(maven.CompileResolver)
+	compileResolver, ok := jr.lang.mavenResolverFor(pc).(maven.CompileResolver)
 	if !ok {
 		return
 	}
@@ -624,10 +624,11 @@ func (jr *Resolver) resolveMavenWholePackageClass(pc *javaconfig.Config, classNa
 		return l, nil
 	}
 
+	mavenResolver := jr.lang.mavenResolverFor(pc)
 	excludedArtifacts := pc.ExcludedArtifacts()
 	mavenRepositoryName := pc.MavenRepositoryName()
 	packageName := className.PackageName()
-	l, err := jr.lang.mavenResolver.Resolve(packageName, excludedArtifacts, mavenRepositoryName)
+	l, err := mavenResolver.Resolve(packageName, excludedArtifacts, mavenRepositoryName)
 	if err == nil {
 		return l, nil
 	}
@@ -644,7 +645,7 @@ func (jr *Resolver) resolveMavenWholePackageClass(pc *javaconfig.Config, classNa
 		}
 		seen[candidateName] = struct{}{}
 		candidatePackage := types.NewPackageName(candidateName)
-		l, err = jr.lang.mavenResolver.Resolve(candidatePackage, excludedArtifacts, mavenRepositoryName)
+		l, err = mavenResolver.Resolve(candidatePackage, excludedArtifacts, mavenRepositoryName)
 		if err == nil {
 			return l, nil
 		}
@@ -750,8 +751,8 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 		}
 		for _, pkg := range requiredPackageNames.SortedSlice() {
 			if unresolved := unresolvedByPackage[pkg]; len(unresolved) > 0 && !resolvedPackages[pkg] && !erroredPackages[pkg] {
-				if jr.lang.mavenResolver != nil {
-					if _, err := jr.lang.mavenResolver.Resolve(pkg, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil {
+				if mavenResolver := jr.lang.mavenResolverFor(pc); mavenResolver != nil {
+					if _, err := mavenResolver.Resolve(pkg, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil {
 						var multipleExternal *maven.MultipleExternalImportsError
 						if errors.As(err, &multipleExternal) {
 							jr.lang.logger.Error().Strs("classes", unresolved).Msg("Append one of the following to BUILD.bazel:")
@@ -1033,7 +1034,8 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 		return l, false
 	}
 
-	if l, err := jr.lang.mavenResolver.Resolve(imp, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil {
+	mavenResolver := jr.lang.mavenResolverFor(pc)
+	if l, err := mavenResolver.Resolve(imp, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil {
 		var noExternal *maven.NoExternalImportsError
 		var multipleExternal *maven.MultipleExternalImportsError
 
@@ -1041,7 +1043,7 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 			// do not fail, the package might be provided elsewhere
 		} else if errors.As(err, &multipleExternal) {
 			if kotlinSources && len(pkgClasses) == 0 {
-				if compileResolver, ok := jr.lang.mavenResolver.(maven.CompileResolver); ok {
+				if compileResolver, ok := mavenResolver.(maven.CompileResolver); ok {
 					group, compileErr := compileResolver.ResolveCompilePackage(imp, pc.ExcludedArtifacts(), pc.MavenRepositoryName())
 					if compileErr == nil && len(group) > 0 {
 						// This mode is Kotlin-specific, so do not let its root leak
@@ -1056,7 +1058,7 @@ func (jr *Resolver) resolveSinglePackageWithAmbiguity(c *config.Config, pc *java
 				// Class lookup errors also need the caller's class-level resolution path.
 				for _, className := range pkgClasses {
 					cls := types.NewClassName(imp, className)
-					if resolved, err := jr.lang.mavenResolver.ResolveClass(cls, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil || resolved != label.NoLabel {
+					if resolved, err := mavenResolver.ResolveClass(cls, pc.ExcludedArtifacts(), pc.MavenRepositoryName()); err != nil || resolved != label.NoLabel {
 						return label.NoLabel, true
 					}
 				}

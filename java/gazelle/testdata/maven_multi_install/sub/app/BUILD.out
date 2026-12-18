@@ -1,0 +1,11 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "app",
+    srcs = ["App.java"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "@maven_sub//:org_eclipse_jetty_ee10_jetty_ee10_servlet",
+        "@maven_sub//:org_eclipse_jetty_jetty_server",
+    ],
+)

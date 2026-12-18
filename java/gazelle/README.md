@@ -64,6 +64,19 @@ adding comments to your root `BUILD.bazel` file. For example, to set
 # gazelle:java_maven_install_file project/main_maven_install.json
 ```
 
+### Several Maven installs
+
+A subtree that builds against another Maven install sets both directives in
+its own `BUILD.bazel`, and one Gazelle run resolves each directory against its
+own install:
+
+```starlark
+# gazelle:java_maven_install_file subproject/maven_sub_install.json
+# gazelle:java_maven_repository_name maven_sub
+```
+
+Each install's lock file is read once per run.
+
 See [javaconfig/config.go](javaconfig/config.go) for a list of configuration
 options and their documentation.
 

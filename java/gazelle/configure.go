@@ -9,7 +9,6 @@ import (
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser"
-	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 	"github.com/bazelbuild/bazel-gazelle/config"
 	"github.com/bazelbuild/bazel-gazelle/rule"
@@ -399,17 +398,7 @@ func (jc *Configurer) Configure(c *config.Config, rel string, f *rule.File) {
 		runner.StartPrefetch(c, jc.javaSourceRoots, jc.javaBatchSize)
 	}
 
-	if jc.lang.mavenResolver == nil {
-		resolver, err := maven.NewResolver(
-			maven.WithInstallFile(cfg.MavenInstallFile()),
-			maven.WithIndexFile(cfg.MavenIndexFile()),
-			maven.WithLogger(jc.lang.logger),
-		)
-		if err != nil {
-			jc.lang.logger.Fatal().Err(err).Msg("error creating Maven resolver")
-		}
-		jc.lang.mavenResolver = resolver
-	}
+	jc.lang.ensureMavenResolver(mavenInstallOf(cfg))
 }
 
 func (jc *Configurer) parseTwoClassNamesDirective(

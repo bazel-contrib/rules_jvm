@@ -1,0 +1,2 @@
+# gazelle:java_generate_proto false
+# gazelle:java_generate_binary false
