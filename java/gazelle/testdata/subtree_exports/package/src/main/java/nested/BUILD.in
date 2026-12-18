@@ -1,0 +1,2 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+java_export(name = "nested", maven_coordinates = "example:package_nested:1")

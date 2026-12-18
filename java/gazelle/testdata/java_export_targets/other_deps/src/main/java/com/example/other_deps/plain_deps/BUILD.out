@@ -1,17 +1,24 @@
-load("@contrib_rules_jvm//java:defs.bzl", "java_export")
-load("@rules_java//java:defs.bzl", "java_library")
+load("//:custom_java_rules.bzl", "custom_java_export", "custom_java_library")
 
-java_export(
-    name = "plain_deps_export",
+# gazelle:map_kind java_library custom_java_library //:custom_java_rules.bzl
+# gazelle:map_kind java_export custom_java_export //:custom_java_rules.bzl
+
+custom_java_export(
+    name = "plain_deps",
     maven_coordinates = "com.example:plain_deps:0.1",
     visibility = ["//:__subpackages__"],
+    exports = [
+        ":plain_deps-sources",
+        "//other_deps/src/main/java/com/example/other_deps/plain_deps/dep",
+    ],
+)
+
+custom_java_library(
+    name = "plain_deps-sources",
+    srcs = ["PlainDep.java"],
+    visibility = [
+        "//other_deps/src/main/java/com/example/other_deps/plain_deps:__pkg__",
+        "//other_deps/src/main/java/com/example/other_deps/plain_deps/dep:__pkg__",
+    ],
     deps = ["//other_deps/src/main/java/com/example/other_deps/plain_deps/dep"],
 )
-
-java_library(
-    name = "plain_deps",
-    srcs = ["PlainDep.java"],
-    visibility = ["//:__subpackages__"],
-    deps = [":plain_deps_export"],
-)
-

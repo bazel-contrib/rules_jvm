@@ -1,12 +1,14 @@
 package gazelle
 
 import (
+	"fmt"
 	"path"
 	"slices"
 	"strings"
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/javaconfig"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/component"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/kotlin"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/maven"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
@@ -99,7 +101,33 @@ func (jr *Resolver) publicBoundaryForProvider(lbl label.Label) (label.Label, boo
 }
 
 func (jr *Resolver) subtreeOwner(lbl label.Label) (label.Label, bool) {
-	return label.NoLabel, false
+	owner, found := jr.components.BoundaryForMember(lbl)
+	if !found {
+		return label.NoLabel, false
+	}
+	record, found := jr.providerRules[owner]
+	return owner, found && isSubtreeExport(record.config, record.file, record.rule)
+}
+
+func (jr *Resolver) indexForwardedAPIs(edges []component.Edge) (map[label.Label]label.Label, error) {
+	preferred := make(map[label.Label]label.Label)
+	for _, edge := range edges {
+		owners := []label.Label{edge.To}
+		if jr.isPublicBoundary(edge.To) {
+			for _, p := range jr.components.Registry().Providers() {
+				if slices.Contains(jr.publicationsForProvider(p.Label(), true), edge.To) {
+					owners = append(owners, p.Label())
+				}
+			}
+		}
+		for _, owner := range owners {
+			if previous, found := preferred[owner]; found && previous != edge.From {
+				return nil, fmt.Errorf("%s: %s has conflicting API forwarders %s and %s", javaconfig.JavaForwardAPI, owner, previous, edge.From)
+			}
+			preferred[owner] = edge.From
+		}
+	}
+	return preferred, nil
 }
 
 func (jr *Resolver) publicationsForProvider(from label.Label, includeDependencies bool) []label.Label {
@@ -200,6 +228,161 @@ func (jr *Resolver) publicationDependencies(current label.Label, includeDependen
 func ruleIsNeverlink(r *rule.Rule) bool {
 	value := r.Attr("neverlink")
 	return value != nil && build.FormatString(value) != "False"
+}
+
+// Compiler-supplied stdlib jars do not create Maven dependency edges.
+func (jr *Resolver) populateKotlinPublicationDeps(c *config.Config, pc *javaconfig.Config, r *rule.Rule, from label.Label) {
+	from = normalizeLabelPreference(from, c.RepoName, from)
+	if jr.components == nil || !jr.isPublicBoundary(from) {
+		return
+	}
+	clearGeneratedKotlinRuntime(r)
+	if jr.kotlinPublicationDeps == nil {
+		jr.kotlinPublicationDeps = make(map[label.Label]string)
+		// Unknown deployment exclusions may still leave Kotlin in the published jar.
+		publications := jr.indexProviderPublications(true, true)
+		for _, p := range jr.components.Registry().Providers() {
+			attr := ""
+			if p.DirectKotlinCompilation() || jr.providerCompilesKotlin(p.Label()) {
+				attr = "runtime_deps"
+			}
+			for _, class := range p.PublicAPIClasses() {
+				if kotlin.IsStdlib(class.PackageName()) || class.PackageName().Name == "kotlin.reflect" {
+					attr = "exports"
+					break
+				}
+			}
+			if attr == "" {
+				continue
+			}
+			for _, publication := range publications[p.Label()] {
+				if jr.kotlinPublicationDeps[publication] != "exports" {
+					jr.kotlinPublicationDeps[publication] = attr
+				}
+			}
+		}
+	}
+	attr := jr.kotlinPublicationDeps[from]
+	if attr == "" {
+		return
+	}
+	stdlib := maven.LabelFromArtifact(pc.MavenRepositoryName(), "org.jetbrains.kotlin:kotlin-stdlib").String()
+	if attr == "runtime_deps" {
+		original := jr.providerRules[from].rule
+		if hasUnconditionalLabel(r.Attr("exports"), stdlib) || (original != nil && hasKeptUnconditionalLabel(original.Attr("exports"), stdlib, keepsAttribute(original, "exports"))) {
+			return
+		}
+	}
+	if hasUnconditionalLabel(r.Attr(attr), stdlib) {
+		return
+	}
+	if keepsAttribute(r, attr) {
+		return
+	}
+	dependency := &build.StringExpr{Value: stdlib}
+	if attr == "runtime_deps" {
+		dependency.Comment().Suffix = []build.Comment{{Token: generatedKotlinRuntimeComment}}
+	}
+	expr := appendUnconditionalLabel(r.Attr(attr), dependency)
+	r.DelAttr(attr)
+	if attr == "runtime_deps" {
+		r.SetAttr(attr, kotlinRuntimeValue{expr})
+	} else {
+		r.SetAttr(attr, expr)
+	}
+}
+
+func (jr *Resolver) providerCompilesKotlin(lbl label.Label) bool {
+	record, found := jr.providerRules[lbl]
+	return found && ruleHasKotlinSources(record.rule)
+}
+
+const generatedKotlinRuntimeComment = "# gazelle:generated kotlin_stdlib"
+
+// Runtime values already retain user input, including arbitrary select conditions.
+type kotlinRuntimeValue struct{ expr build.Expr }
+
+func (v kotlinRuntimeValue) BzlExpr() build.Expr         { return v.expr }
+func (v kotlinRuntimeValue) Merge(build.Expr) build.Expr { return v.expr }
+
+// Explicit runtime dependencies survive regeneration; generated ones follow sources.
+func clearGeneratedKotlinRuntime(r *rule.Rule) {
+	expr := r.Attr("runtime_deps")
+	if expr == nil || keepsAttribute(r, "runtime_deps") {
+		return
+	}
+	changed := false
+	build.Walk(expr, func(node build.Expr, _ []build.Expr) {
+		if list, ok := node.(*build.ListExpr); ok {
+			list.List = slices.DeleteFunc(list.List, func(entry build.Expr) bool {
+				remove := !rule.ShouldKeep(entry) && slices.ContainsFunc(entry.Comment().Suffix, func(comment build.Comment) bool {
+					return comment.Token == generatedKotlinRuntimeComment
+				})
+				changed = changed || remove
+				return remove
+			})
+		}
+	})
+	if changed {
+		r.DelAttr("runtime_deps")
+		if list, ok := expr.(*build.ListExpr); !ok || len(list.List) > 0 {
+			r.SetAttr("runtime_deps", kotlinRuntimeValue{expr})
+		}
+	}
+}
+
+func appendUnconditionalLabel(expr build.Expr, dependency *build.StringExpr) build.Expr {
+	switch value := expr.(type) {
+	case *build.ListExpr:
+		value.List = append(value.List, dependency)
+		return value
+	case *build.BinaryExpr:
+		if value.Op == "+" {
+			value.X = appendUnconditionalLabel(value.X, dependency)
+			return value
+		}
+	}
+	list := &build.ListExpr{List: []build.Expr{dependency}}
+	if expr == nil {
+		return list
+	}
+	return &build.BinaryExpr{X: list, Op: "+", Y: expr}
+}
+
+func hasUnconditionalLabel(expr build.Expr, dependency string) bool {
+	switch expr := expr.(type) {
+	case *build.ListExpr:
+		return slices.ContainsFunc(expr.List, func(entry build.Expr) bool {
+			value, ok := entry.(*build.StringExpr)
+			return ok && value.Value == dependency
+		})
+	case *build.BinaryExpr:
+		return expr.Op == "+" && (hasUnconditionalLabel(expr.X, dependency) || hasUnconditionalLabel(expr.Y, dependency))
+	}
+	return false
+}
+
+func keepsAttribute(r *rule.Rule, attr string) bool {
+	comments := r.AttrComments(attr)
+	return r.ShouldKeep() || (r.Attr(attr) != nil && rule.ShouldKeep(r.Attr(attr))) || (comments != nil && rule.ShouldKeep(&build.AssignExpr{Comments: *comments}))
+}
+
+func hasKeptUnconditionalLabel(expr build.Expr, dependency string, kept bool) bool {
+	if expr == nil {
+		return false
+	}
+	kept = kept || rule.ShouldKeep(expr)
+	switch expr := expr.(type) {
+	case *build.StringExpr:
+		return kept && expr.Value == dependency
+	case *build.ListExpr:
+		return slices.ContainsFunc(expr.List, func(entry build.Expr) bool {
+			return hasKeptUnconditionalLabel(entry, dependency, kept)
+		})
+	case *build.BinaryExpr:
+		return expr.Op == "+" && (hasKeptUnconditionalLabel(expr.X, dependency, kept) || hasKeptUnconditionalLabel(expr.Y, dependency, kept))
+	}
+	return false
 }
 
 func stopsPublicationTraversal(r *rule.Rule, includeDependencies bool) bool {

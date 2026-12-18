@@ -242,6 +242,12 @@ var baseJavaLoads = []rule.LoadInfo{
 			"kt_jvm_library",
 		},
 	},
+	{
+		Name: "@rules_jvm_external//:kt_defs.bzl",
+		Symbols: []string{
+			"kt_jvm_export",
+		},
+	},
 }
 
 func (l *javaLang) Loads() []rule.LoadInfo {

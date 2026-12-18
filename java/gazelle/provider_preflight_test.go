@@ -289,7 +289,7 @@ func TestPreflightAppliesFriendArtifactExclusions(t *testing.T) {
 
 		pubFile, err := rule.LoadData("pub/BUILD.bazel", "pub", []byte(`
 kt_jvm_library(name = "main", srcs = ["Main.kt"])
-java_export(name = "pub", maven_coordinates = "g:main:1.0.0", exports = [":main"])
+java_export(name = "pub_export", maven_coordinates = "g:main:1.0.0", exports = [":main"])
 `))
 		if err != nil {
 			t.Fatal(err)

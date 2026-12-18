@@ -1,0 +1,20 @@
+# gazelle:java_module_granularity module
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_export(
+    name = "java",
+    maven_coordinates = "example:module:1",
+    exports = [":java-sources"],
+)
+
+java_library(
+    name = "java-sources",
+    srcs = [
+        "unused/Unused.java",
+        "uses/Uses.java",
+    ],
+    visibility = ["//module/src/main/java:__pkg__"],
+    exports = ["//module/src/main/java/nested"],
+    deps = ["//module/src/main/java/nested"],
+)

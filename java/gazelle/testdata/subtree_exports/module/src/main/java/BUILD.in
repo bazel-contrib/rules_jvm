@@ -1,0 +1,3 @@
+# gazelle:java_module_granularity module
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+java_export(name = "java", maven_coordinates = "example:module:1", exports = [":obsolete", "//module/src/main/java/unused_nested"])

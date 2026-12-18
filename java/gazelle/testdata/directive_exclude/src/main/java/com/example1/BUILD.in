@@ -1,1 +1,11 @@
 # gazelle:java_extension disabled
+
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "retained",
+    srcs = [
+        "Main.java",
+        "Other.java",
+    ],
+)

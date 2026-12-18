@@ -1,0 +1,14 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_export(
+    name = "unused_nested",
+    maven_coordinates = "example:module_unused_nested:1",
+    exports = [":unused_nested-sources"],
+)
+
+java_library(
+    name = "unused_nested-sources",
+    srcs = ["api/NotUsed.java"],
+    visibility = ["//module/src/main/java/unused_nested:__pkg__"],
+)

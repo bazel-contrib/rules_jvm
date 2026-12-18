@@ -111,6 +111,7 @@ type Resolver struct {
 	forwardedAPIs                map[label.Label]label.Label
 	providerPublications         map[bool]map[label.Label][]label.Label
 	providersBySourcesetRoot     map[string][]label.Label
+	kotlinPublicationDeps        map[label.Label]string
 	kotlinConsumers              map[label.Label]providerRule
 	loadFixerTables              map[loadFixerCacheKey]loadFixerTable
 	inferredProviderDependencies map[label.Label][]label.Label
@@ -121,6 +122,7 @@ type Resolver struct {
 	// configs provides a map from pkg to config. This allows us to use the config in
 	// Embeds.
 	configs         map[string]*config.Config
+	additionalFiles []*rule.File
 	providersFailed bool
 }
 
@@ -280,6 +282,31 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 
 	depsOverrides := jr.populateAttr(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
 	jr.populateAttr(c, packageConfig, r, "exports", resolveInput.ExportedPackageNames, resolveInput.ExportedClassNames, ix, isTestRule, from, resolveInput.PackageNames)
+	if record, found := jr.providerRules[label.New("", from.Pkg, from.Name)]; found && jr.components != nil && classifierFor(c).hasRole(r.Kind(), roleExport) && isSubtreeExport(c, record.file, record.rule) {
+		members := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+		for _, member := range jr.components.Members(from) {
+			if _, found := jr.providerRules[member]; found {
+				members.Add(simplifyLabel(c.RepoName, member, from))
+			}
+		}
+		if err := setLabelAttrIncludingExistingValues(r, "exports", members); err != nil {
+			jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid label in exports")
+			jr.lang.hasHadErrors = true
+		}
+	}
+	if jr.components != nil && jr.isPublicBoundary(normalizeLabelPreference(from, c.RepoName, from)) {
+		reexports := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
+		for _, edge := range jr.components.EdgesFrom(from) {
+			if edge.Kind == component.ReExport {
+				reexports.Add(simplifyLabel(c.RepoName, edge.To, from))
+			}
+		}
+		if err := setLabelAttrIncludingExistingValues(r, "exports", reexports); err != nil {
+			jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("invalid label in exports")
+			jr.lang.hasHadErrors = true
+		}
+	}
+	jr.populateKotlinPublicationDeps(c, packageConfig, r, from)
 	if ruleHasKotlinSources(r) {
 		jr.addMavenCompileCompanions(c, packageConfig, r, resolveInput, from)
 	}

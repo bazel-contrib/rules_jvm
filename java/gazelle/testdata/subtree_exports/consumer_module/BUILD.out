@@ -1,0 +1,9 @@
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_library(
+    name = "consumer_module",
+    srcs = ["User.java"],
+    visibility = ["//:__subpackages__"],
+    exports = ["//module/src/main/java"],
+    deps = ["//module/src/main/java"],
+)

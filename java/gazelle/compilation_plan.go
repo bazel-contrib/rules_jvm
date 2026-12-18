@@ -35,12 +35,43 @@ func sourceSetForPackage(cfg *javaconfig.Config, pkg *java.Package) compilation.
 
 func (l *javaLang) recordSourceFacts(c *config.Config, rel string, cfg *javaconfig.Config, pkg *java.Package) error {
 	sourceSet := sourceSetForPackage(cfg, pkg)
+	pkg.InternalAccessBoundary = l.internalAccessBoundary(c, rel, sourceSet)
 	facts, err := javaparser.SourceFactsFromPackage(rel, sourceSet, pkg)
 	if err != nil {
 		return err
 	}
 	l.sourceFacts[rel] = facts
 	return nil
+}
+
+func (l *javaLang) internalAccessBoundary(c *config.Config, directory string, sourceSet compilation.SourceSet) string {
+	cfgs := c.Exts[languageName].(javaconfig.Configs)
+	kinds := classifierFor(c)
+	for {
+		if file := l.buildFiles[directory]; file != nil {
+			if export := subtreeExport(c, directory, file); export != nil {
+				exportSourceSet := productionSourceSet
+				if cfgs[directory].TestOnly() || ruleIsTestOnly(export) {
+					exportSourceSet = supportSourceSet
+				}
+				if exportSourceSet == sourceSet {
+					return label.New("", directory, export.Name()).String()
+				}
+			}
+			for _, r := range file.Rules {
+				if kinds.hasRole(r.Kind(), roleExport) {
+					return ""
+				}
+			}
+		}
+		if directory == "" {
+			return ""
+		}
+		directory = path.Dir(directory)
+		if directory == "." {
+			directory = ""
+		}
+	}
 }
 
 func (l *javaLang) buildCompilationPlan(c *config.Config, root, granularity string) (compilation.CompilationPlan, error) {
@@ -64,14 +95,17 @@ func (l *javaLang) buildCompilationPlan(c *config.Config, root, granularity stri
 			{Name: testSourceSet, Dependencies: []compilation.SourceSet{productionSourceSet, supportSourceSet}},
 		},
 	}
+	addFacts := func(facts compilation.SourceFacts) {
+		request.Facts = append(request.Facts, facts.WithInternalAccessBoundary(l.internalAccessBoundary(c, facts.Directory(), facts.SourceSet())))
+	}
 	if granularity == "package" {
 		if facts, exists := l.sourceFacts[root]; exists {
-			request.Facts = append(request.Facts, facts)
+			addFacts(facts)
 		}
 	} else {
 		for directory, facts := range l.sourceFacts {
 			if isOwnedByModuleRoot(cfgs, directory, root) {
-				request.Facts = append(request.Facts, facts)
+				addFacts(facts)
 			}
 		}
 	}

@@ -7,9 +7,8 @@ java_library(
     deps = ["//removed"],
 )
 
-# keep
 java_library(
-    name = "custom",
+    name = "old_solo",
     srcs = ["solo/Solo.java"],
-    visibility = ["//visibility:private"],
+    deps = ["//old_solo"],
 )

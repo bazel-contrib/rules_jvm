@@ -1,0 +1,17 @@
+load("@contrib_rules_jvm//java:defs.bzl", "java_export")
+load("@rules_java//java:defs.bzl", "java_library")
+
+java_export(
+    name = "nested",
+    maven_coordinates = "example:module_nested:1",
+    exports = [":nested-sources"],
+)
+
+java_library(
+    name = "nested-sources",
+    srcs = [
+        "Api.java",
+        "spare/Spare.java",
+    ],
+    visibility = ["//module/src/main/java/nested:__pkg__"],
+)
