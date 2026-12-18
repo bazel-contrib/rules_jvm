@@ -1,5 +1,5 @@
 load("@bazel_lib//lib:copy_file.bzl", "copy_file")
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "servermanager",
@@ -28,6 +28,13 @@ go_library(
         "@org_golang_google_grpc//:grpc",
         "@rules_go//go/runfiles",
     ],
+)
+
+go_test(
+    name = "servermanager_test",
+    size = "small",
+    srcs = ["servermanager_test.go"],
+    embed = [":servermanager"],
 )
 
 copy_file(

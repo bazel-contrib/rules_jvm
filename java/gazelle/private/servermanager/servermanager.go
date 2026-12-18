@@ -44,12 +44,23 @@ func New(workspace, javaLogLevel string, cpus int) (*ServerManager, error) {
 }
 
 func (m *ServerManager) Connect() (*grpc.ClientConn, error) {
+	return m.connect(m)
+}
+
+func (m *ServerManager) connect(locator JavaparserLocator) (conn *grpc.ClientConn, retErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.conn != nil {
 		return m.conn, nil
 	}
+
+	var cmd *exec.Cmd
+	defer func() {
+		if retErr != nil {
+			cleanupFailedConnect(cmd, m.tmpdir)
+		}
+	}()
 	logLevelFlag := fmt.Sprintf("-Dorg.slf4j.simpleLogger.defaultLogLevel=%s", m.javaLogLevel)
 
 	jvmFlags := []string{
@@ -59,24 +70,20 @@ func (m *ServerManager) Connect() (*grpc.ClientConn, error) {
 
 	portFilePath := filepath.Join(m.tmpdir, "port")
 
-	javaParserPath, err := m.locateJavaparser(jvmFlags)
+	javaParserPath, err := locator.locateJavaparser(jvmFlags)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find javaparser: %w", err)
 	}
 
-	commandArgs := []string{
-		javaParserPath,
-	}
-	for _, arg := range m.startupFlags(jvmFlags) {
-		commandArgs = append(commandArgs, arg)
-	}
+	commandArgs := []string{javaParserPath}
+	commandArgs = append(commandArgs, locator.startupFlags(jvmFlags)...)
 	commandArgs = append(commandArgs,
 		"--server-port-file-path", portFilePath,
 		"--workspace", m.workspace,
 		"--idle-timeout", "30",
 	)
 
-	cmd := exec.Command(commandArgs[0], commandArgs[1:]...)
+	cmd = exec.Command(commandArgs[0], commandArgs[1:]...)
 
 	// Send JavaParser stdout to stderr for two reasons:
 	//  1. We don't want to pollute our own stdout
@@ -95,7 +102,7 @@ func (m *ServerManager) Connect() (*grpc.ClientConn, error) {
 
 	addr := fmt.Sprintf("localhost:%d", port)
 
-	conn, err := grpc.DialContext(context.Background(), addr, grpc.WithInsecure(), grpc.WithBlock())
+	conn, err = grpc.DialContext(context.Background(), addr, grpc.WithInsecure(), grpc.WithBlock())
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to javaparser server: %w", err)
 	}
@@ -103,6 +110,14 @@ func (m *ServerManager) Connect() (*grpc.ClientConn, error) {
 	m.conn = conn
 
 	return conn, nil
+}
+
+func cleanupFailedConnect(cmd *exec.Cmd, tmpdir string) {
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+	_ = os.RemoveAll(tmpdir)
 }
 
 func readPort(path string) (int32, error) {
@@ -134,21 +149,20 @@ func (m *ServerManager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.conn == nil {
-		return
+	if m.conn != nil {
+		cc := pb.NewLifecycleClient(m.conn)
+
+		// Ask the server to shut down, but don't block indefinitely.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = cc.Shutdown(ctx, &pb.ShutdownRequest{})
+
+		// Give the server a brief moment to send GOAWAY and close cleanly to avoid DEBUG stacktraces.
+		time.Sleep(100 * time.Millisecond)
+
+		m.conn.Close()
+		m.conn = nil
 	}
 
-	cc := pb.NewLifecycleClient(m.conn)
-
-	// Ask the server to shut down, but don't block indefinitely.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = cc.Shutdown(ctx, &pb.ShutdownRequest{})
-
-	// Give the server a brief moment to send GOAWAY and close cleanly to avoid DEBUG stacktraces.
-	time.Sleep(100 * time.Millisecond)
-
-	m.conn.Close()
-
-	m.conn = nil
+	_ = os.RemoveAll(m.tmpdir)
 }
