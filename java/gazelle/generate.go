@@ -1788,11 +1788,11 @@ func javaFileClassesOwnMain(classes map[string]struct{}, main types.ClassName) b
 		if _, ok := classes[candidate]; ok {
 			return true
 		}
-		lastDot := strings.LastIndex(candidate, ".")
-		if lastDot < 0 || (packageName != "" && lastDot <= len(packageName)) {
+		lastSep := strings.LastIndexAny(candidate, ".$")
+		if lastSep < 0 || (packageName != "" && lastSep <= len(packageName)) {
 			return false
 		}
-		candidate = candidate[:lastDot]
+		candidate = candidate[:lastSep]
 	}
 }
 

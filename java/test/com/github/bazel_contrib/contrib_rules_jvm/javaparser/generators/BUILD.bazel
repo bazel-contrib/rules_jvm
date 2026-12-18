@@ -10,6 +10,7 @@ java_test_suite(
         "ClasspathParserTest.java",
         "GrpcServerTest.java",
         "JavaIdentifierTest.java",
+        "KtParserAccuracyTest.java",
         "KtParserTest.java",
         "TypeNameResolverTest.java",
     ],
