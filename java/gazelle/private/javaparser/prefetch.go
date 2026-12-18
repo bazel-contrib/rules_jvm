@@ -202,17 +202,19 @@ func (p *prefetch) matches(rel string, files []string, snapshot cacheKey) bool {
 
 func mergePackageMetadata(a, b *pb.Package) *pb.Package {
 	result := &pb.Package{
-		Name:                                   a.Name,
-		ImportedClasses:                        unionStrings(a.ImportedClasses, b.ImportedClasses),
-		ImportedPackagesWithoutSpecificClasses: unionStrings(a.ImportedPackagesWithoutSpecificClasses, b.ImportedPackagesWithoutSpecificClasses),
-		WildcardImports:                        unionStrings(a.WildcardImports, b.WildcardImports),
-		Mains:                                  unionStrings(a.Mains, b.Mains),
-		ExportedClasses:                        unionStrings(a.ExportedClasses, b.ExportedClasses),
-		InternalClasses:                        unionStrings(a.InternalClasses, b.InternalClasses),
-		AmbiguousInternalClasses:               unionStrings(a.AmbiguousInternalClasses, b.AmbiguousInternalClasses),
-		HasInternalDeclarations:                a.GetHasInternalDeclarations() || b.GetHasInternalDeclarations(),
-		DeclaredClasses:                        unionStrings(a.DeclaredClasses, b.DeclaredClasses),
-		PerClassMetadata:                       make(map[string]*pb.PerClassMetadata),
+		Name:                                    a.Name,
+		ImportedClasses:                         unionStrings(a.ImportedClasses, b.ImportedClasses),
+		ImportedPackagesWithoutSpecificClasses:  unionStrings(a.ImportedPackagesWithoutSpecificClasses, b.ImportedPackagesWithoutSpecificClasses),
+		WildcardImports:                         unionStrings(a.WildcardImports, b.WildcardImports),
+		Mains:                                   unionStrings(a.Mains, b.Mains),
+		ExportedClasses:                         unionStrings(a.ExportedClasses, b.ExportedClasses),
+		DefaultImportSamePackageClasses:         unionStrings(a.DefaultImportSamePackageClasses, b.DefaultImportSamePackageClasses),
+		DefaultImportSamePackageExportedClasses: unionStrings(a.DefaultImportSamePackageExportedClasses, b.DefaultImportSamePackageExportedClasses),
+		InternalClasses:                         unionStrings(a.InternalClasses, b.InternalClasses),
+		AmbiguousInternalClasses:                unionStrings(a.AmbiguousInternalClasses, b.AmbiguousInternalClasses),
+		HasInternalDeclarations:                 a.GetHasInternalDeclarations() || b.GetHasInternalDeclarations(),
+		DeclaredClasses:                         unionStrings(a.DeclaredClasses, b.DeclaredClasses),
+		PerClassMetadata:                        make(map[string]*pb.PerClassMetadata),
 	}
 	for _, source := range []*pb.Package{a, b} {
 		for name, metadata := range source.PerClassMetadata {

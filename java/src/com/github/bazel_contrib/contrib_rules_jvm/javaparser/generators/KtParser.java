@@ -160,6 +160,12 @@ public class KtParser implements AutoCloseable {
   private static void pruneParsedPackageData(ParsedPackageData data, Set<String> publicTypes) {
     data.usedTypes.removeAll(data.packages);
     data.exportedTypes.removeAll(data.packages);
+    data.defaultImportSamePackageTypes.removeAll(data.packages);
+    data.defaultImportSamePackageTypes.removeAll(data.declaredTypes);
+    data.defaultImportSamePackageTypes.removeAll(data.usedTypes);
+    data.defaultImportSamePackageExportedTypes.removeAll(data.packages);
+    data.defaultImportSamePackageExportedTypes.removeAll(data.declaredTypes);
+    data.defaultImportSamePackageExportedTypes.removeAll(data.exportedTypes);
     // Imports identify names, not overloads. Preserve ambiguity for publication-aware grouping.
     data.ambiguousInternalTypes.addAll(data.internalTypes);
     data.ambiguousInternalTypes.retainAll(publicTypes);
@@ -920,7 +926,8 @@ public class KtParser implements AutoCloseable {
         if (name != null && (name.contains(".") || isLikelyClassName(name))) {
           FqName filePackage = reference.getContainingKtFile().getPackageFqName();
           String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
-          resolveTypeName(name, currentPackage).ifPresent(packageData.usedTypes::add);
+          resolveTypeName(name, currentPackage, DefaultImportMode.USED)
+              .ifPresent(packageData.usedTypes::add);
         }
       }
 
@@ -1341,11 +1348,15 @@ public class KtParser implements AutoCloseable {
         String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
         // FQN-shaped and alias-qualified types share the resolver so a leading alias wins.
         if (userType.getQualifier() != null) {
-          return resolveTypeName(reconstructQualifiedName(userType), currentPackage);
+          return resolveTypeName(
+              reconstructQualifiedName(userType), currentPackage, DefaultImportMode.EXPORTED);
         }
         String identifier = userType.getReferencedName();
         boolean isClassLike = identifier != null && isLikelyClassName(identifier);
-        return resolveTypeName(identifier, isClassLike ? currentPackage : null);
+        return resolveTypeName(
+            identifier,
+            isClassLike ? currentPackage : null,
+            isClassLike ? DefaultImportMode.EXPORTED : DefaultImportMode.NONE);
       }
       return Optional.empty();
     }
@@ -1371,11 +1382,12 @@ public class KtParser implements AutoCloseable {
       }
       FqName filePackage = contextElement.getContainingKtFile().getPackageFqName();
       String currentPackage = filePackage.isRoot() ? null : filePackage.asString();
-      resolveTypeName(name, currentPackage).ifPresent(packageData.usedTypes::add);
+      resolveTypeName(name, currentPackage, DefaultImportMode.USED)
+          .ifPresent(packageData.usedTypes::add);
     }
 
     private Optional<String> resolveTypeName(
-        @Nullable String name, @Nullable String currentPackage) {
+        @Nullable String name, @Nullable String currentPackage, DefaultImportMode mode) {
       if (name == null || name.isEmpty()) {
         return Optional.empty();
       }
@@ -1396,15 +1408,17 @@ public class KtParser implements AutoCloseable {
           || currentPackage.isEmpty()) {
         return Optional.empty();
       }
-      return resolveSamePackageTypeName(name, currentPackage);
+      return resolveSamePackageTypeName(name, currentPackage, mode);
     }
 
-    private Optional<String> resolveSamePackageTypeName(String name, String currentPackage) {
+    private Optional<String> resolveSamePackageTypeName(
+        String name, String currentPackage, DefaultImportMode mode) {
       String firstSegment = leadingSegment(name);
       if (batchSummary.isDeclaredInPackage(currentPackage, firstSegment)) {
         return Optional.of(currentPackage + "." + name);
       }
       if (isDefaultImportedSimpleName(firstSegment)) {
+        recordDefaultImportCandidate(currentPackage + "." + firstSegment, mode);
         return Optional.empty();
       }
       return Optional.of(currentPackage + "." + name);
@@ -1413,6 +1427,16 @@ public class KtParser implements AutoCloseable {
     private static boolean isDefaultImportedSimpleName(String simpleName) {
       return KOTLIN_WELL_KNOWN_TYPES.contains(simpleName)
           || ClasspathParser.JAVA_LANG_TYPES.contains(simpleName);
+    }
+
+    private void recordDefaultImportCandidate(String candidate, DefaultImportMode mode) {
+      if (mode == DefaultImportMode.NONE) {
+        return;
+      }
+      packageData.defaultImportSamePackageTypes.add(candidate);
+      if (mode == DefaultImportMode.EXPORTED) {
+        packageData.defaultImportSamePackageExportedTypes.add(candidate);
+      }
     }
 
     // Nested.Inner is in scope when Nested is, so only the leading segment matters.
@@ -1739,6 +1763,12 @@ public class KtParser implements AutoCloseable {
     private void popVisibility() {
       visibilityStack.pop();
     }
+  }
+
+  private enum DefaultImportMode {
+    NONE,
+    USED,
+    EXPORTED,
   }
 
   private enum Visibility {

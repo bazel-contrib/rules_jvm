@@ -226,6 +226,35 @@ class GrpcServerTest {
     }
   }
 
+  @Test
+  void parsePackagePopulatesDefaultImportSamePackageCandidates(@TempDir Path workspace)
+      throws Exception {
+    Files.createDirectories(workspace.resolve("pkg"));
+    Files.writeString(
+        workspace.resolve("pkg/Echo.kt"), "package p\nfun echo(r: Result): Result = r\n");
+    ParsePackageRequest request =
+        ParsePackageRequest.newBuilder().setRel("pkg").addFiles("Echo.kt").build();
+    TimeoutHandler timeout = new TimeoutHandler(0);
+    try {
+      var service = new GrpcServer.GrpcService(workspace, timeout);
+      var observer = new RecordingObserver<Package>();
+      service.parsePackage(request, observer);
+
+      assertTrue(observer.completed);
+      assertTrue(
+          observer.value.getDefaultImportSamePackageClassesList().contains("p.Result"),
+          observer.value.getDefaultImportSamePackageClassesList().toString());
+      assertTrue(
+          observer.value.getDefaultImportSamePackageExportedClassesList().contains("p.Result"),
+          observer.value.getDefaultImportSamePackageExportedClassesList().toString());
+      assertTrue(
+          !observer.value.getImportedClassesList().contains("p.Result"),
+          observer.value.getImportedClassesList().toString());
+    } finally {
+      timeout.cancelOutstandingAndStopScheduling();
+    }
+  }
+
   private static final class RecordingObserver<T> implements StreamObserver<T> {
     T value;
     boolean completed;

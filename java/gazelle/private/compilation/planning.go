@@ -314,7 +314,11 @@ func sourceGraph(byDirectory map[string]SourceFacts, dependencies map[string][]s
 			InternalAccessBoundary: fact.internalAccessBoundary,
 		}
 		if includeInternal {
-			pkg.ImportedClasses = sorted_set.NewSortedSetFn(fact.importedClasses, types.ClassNameLess)
+			imported := sorted_set.NewSortedSetFn(fact.importedClasses, types.ClassNameLess)
+			for _, candidate := range fact.defaultImportSamePackageClasses {
+				imported.Add(candidate)
+			}
+			pkg.ImportedClasses = imported
 			pkg.InternalClasses = sorted_set.NewSortedSetFn(fact.internalClasses, types.ClassNameLess)
 			pkg.AmbiguousInternalClasses = sorted_set.NewSortedSetFn(fact.ambiguousInternalClasses, types.ClassNameLess)
 		}
@@ -431,6 +435,9 @@ func addDependencies(units []CompilationUnit, sets []SourceSetPlan) {
 					}
 				}
 				addOwners(owners)
+			}
+			for _, candidate := range fact.defaultImportSamePackageClasses {
+				addOwners(visibleOwners(classOwners[candidate.FullyQualifiedClassName()]))
 			}
 		}
 		for dependency := range dependencies {

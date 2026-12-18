@@ -134,6 +134,22 @@ func (r *Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*ja
 		}
 		exportedClasses.Add(*className)
 	}
+	defaultImportSamePackageClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	for _, candidate := range resp.GetDefaultImportSamePackageClasses() {
+		className, err := types.ParseClassNameInPackage(candidate, packageName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse default-import same-package classes: %w", err)
+		}
+		defaultImportSamePackageClasses.Add(*className)
+	}
+	defaultImportSamePackageExportedClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	for _, candidate := range resp.GetDefaultImportSamePackageExportedClasses() {
+		className, err := types.ParseClassNameInPackage(candidate, packageName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse default-import same-package exported classes: %w", err)
+		}
+		defaultImportSamePackageExportedClasses.Add(*className)
+	}
 	internalClasses := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
 	for _, internal := range resp.GetInternalClasses() {
 		className, err := types.ParseClassNameInPackage(internal, packageName)
@@ -168,17 +184,19 @@ func (r *Runner) ParsePackage(ctx context.Context, in *ParsePackageRequest) (*ja
 	}
 
 	return &java.Package{
-		Name:                                   packageName,
-		ImportedClasses:                        importedClasses,
-		ExportedClasses:                        exportedClasses,
-		InternalClasses:                        internalClasses,
-		DeclaredClasses:                        declaredClasses,
-		ImportedPackagesWithoutSpecificClasses: importedPackages,
-		WildcardImports:                        sorted_set.NewSortedSet(resp.GetWildcardImports()),
-		Mains:                                  mains,
-		Files:                                  sorted_set.NewSortedSet(in.Files),
-		TestPackage:                            java.IsTestPackage(in.Rel),
-		PerClassMetadata:                       perClassMetadata,
+		Name:                                    packageName,
+		ImportedClasses:                         importedClasses,
+		ExportedClasses:                         exportedClasses,
+		DefaultImportSamePackageClasses:         defaultImportSamePackageClasses,
+		DefaultImportSamePackageExportedClasses: defaultImportSamePackageExportedClasses,
+		InternalClasses:                         internalClasses,
+		DeclaredClasses:                         declaredClasses,
+		ImportedPackagesWithoutSpecificClasses:  importedPackages,
+		WildcardImports:                         sorted_set.NewSortedSet(resp.GetWildcardImports()),
+		Mains:                                   mains,
+		Files:                                   sorted_set.NewSortedSet(in.Files),
+		TestPackage:                             java.IsTestPackage(in.Rel),
+		PerClassMetadata:                        perClassMetadata,
 
 		AmbiguousInternalClasses: ambiguousInternalClasses,
 		HasInternalDeclarations:  resp.GetHasInternalDeclarations(),

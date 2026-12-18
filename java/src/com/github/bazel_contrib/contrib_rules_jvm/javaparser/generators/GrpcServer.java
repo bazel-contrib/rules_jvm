@@ -360,6 +360,9 @@ public class GrpcServer {
               .setName(Iterables.getOnlyElement(packages))
               .addAllImportedClasses(data.usedTypes)
               .addAllExportedClasses(data.exportedTypes)
+              .addAllDefaultImportSamePackageClasses(data.defaultImportSamePackageTypes)
+              .addAllDefaultImportSamePackageExportedClasses(
+                  data.defaultImportSamePackageExportedTypes)
               .addAllInternalClasses(data.internalTypes)
               .addAllAmbiguousInternalClasses(data.ambiguousInternalTypes)
               .setHasInternalDeclarations(data.hasInternalDeclarations)

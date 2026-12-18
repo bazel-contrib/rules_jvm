@@ -232,12 +232,14 @@ func ClassNameLess(l, r ClassName) bool {
 }
 
 type ResolveInput struct {
-	PackageNames         *sorted_set.SortedSet[PackageName]
-	ImportedPackageNames *sorted_set.SortedSet[PackageName]
-	ImportedClasses      *sorted_set.SortedSet[ClassName]
-	ExportedPackageNames *sorted_set.SortedSet[PackageName]
-	ExportedClassNames   *sorted_set.SortedSet[ClassName]
-	AnnotationProcessors *sorted_set.SortedSet[ClassName]
+	PackageNames                            *sorted_set.SortedSet[PackageName]
+	ImportedPackageNames                    *sorted_set.SortedSet[PackageName]
+	ImportedClasses                         *sorted_set.SortedSet[ClassName]
+	ExportedPackageNames                    *sorted_set.SortedSet[PackageName]
+	ExportedClassNames                      *sorted_set.SortedSet[ClassName]
+	DefaultImportSamePackageClasses         *sorted_set.SortedSet[ClassName]
+	DefaultImportSamePackageExportedClasses *sorted_set.SortedSet[ClassName]
+	AnnotationProcessors                    *sorted_set.SortedSet[ClassName]
 }
 
 type ResolvableJavaPackage struct {

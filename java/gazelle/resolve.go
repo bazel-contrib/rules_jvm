@@ -293,8 +293,8 @@ func (jr *Resolver) Resolve(c *config.Config, ix *resolve.RuleIndex, rc *repo.Re
 		}
 	}
 
-	depsOverrides := jr.populateAttr(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
-	jr.populateAttr(c, packageConfig, r, "exports", resolveInput.ExportedPackageNames, resolveInput.ExportedClassNames, ix, isTestRule, from, resolveInput.PackageNames)
+	depsOverrides := jr.populateAttrWithDefaultImports(c, packageConfig, r, "deps", resolveInput.ImportedPackageNames, resolveInput.ImportedClasses, resolveInput.DefaultImportSamePackageClasses, ix, isTestRule, from, resolveInput.PackageNames)
+	jr.populateAttrWithDefaultImports(c, packageConfig, r, "exports", resolveInput.ExportedPackageNames, resolveInput.ExportedClassNames, resolveInput.DefaultImportSamePackageExportedClasses, ix, isTestRule, from, resolveInput.PackageNames)
 	if record, found := jr.providerRules[label.New("", from.Pkg, from.Name)]; found && jr.components != nil && classifierFor(c).hasRole(r.Kind(), roleExport) && isSubtreeExport(c, record.file, record.rule) {
 		members := sorted_set.NewSortedSetFn([]label.Label{}, sorted_set.LabelLess)
 		for _, member := range jr.components.Members(from) {
@@ -623,6 +623,10 @@ func findPackageRuleWithOverride(c *config.Config, className types.ClassName) (l
 }
 
 func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) map[label.Label]bool {
+	return jr.populateAttrWithDefaultImports(c, pc, r, attrName, requiredPackageNames, importedClasses, nil, ix, isTestRule, from, ownPackageNames)
+}
+
+func (jr *Resolver) populateAttrWithDefaultImports(c *config.Config, pc *javaconfig.Config, r *rule.Rule, attrName string, requiredPackageNames *sorted_set.SortedSet[types.PackageName], importedClasses *sorted_set.SortedSet[types.ClassName], defaultImportSamePackageClasses *sorted_set.SortedSet[types.ClassName], ix *resolve.RuleIndex, isTestRule bool, from label.Label, ownPackageNames *sorted_set.SortedSet[types.PackageName]) map[label.Label]bool {
 	hasKotlinSources := ruleHasKotlinSources(r)
 	friendPackages := ownPackageNames
 	if !isTestOrFixtureRole(pc, r, isTestRule) || !hasKotlinSources {
@@ -736,6 +740,48 @@ func (jr *Resolver) populateAttr(c *config.Config, pc *javaconfig.Config, r *rul
 		dep, _ := jr.resolveSinglePackageWithAmbiguity(c, pc, imp, ix, from, isTestRule, ownPackageNames, nil, hasKotlinSources, friendPackages)
 		if dep != label.NoLabel {
 			labels.Add(simplifyLabel(c.RepoName, dep, from))
+		}
+	}
+
+	// Resolve candidate same-package classes that may shadow Kotlin default
+	// imports in split packages. Only exact class declarations (or explicit class
+	// overrides) attach a dependency; misses fall back silently to the default
+	// import without whole-package fallback or unresolved-import errors.
+	if defaultImportSamePackageClasses != nil {
+		for _, class := range defaultImportSamePackageClasses.SortedSlice() {
+			pkg := class.PackageName()
+			if jr.implicitProviderClass(hasKotlinSources, from, attrName, class) {
+				continue
+			}
+			if override, found := findClassRuleWithOverride(c, class); found {
+				addOverride(override)
+				continue
+			}
+			if java.IsStdlib(pkg) {
+				continue
+			}
+			selected, err := jr.selectExactProviderImport(c, pc, class, ix, from, isTestRule, preferredExistingLabels)
+			if err != nil {
+				jr.lang.logger.Error().Err(err).Stringer("from", from).Msg("ambiguous JVM import")
+				jr.lang.hasHadErrors = true
+				continue
+			}
+			if selected.Owner.Label == label.NoLabel {
+				continue
+			}
+			dependency := selected.Dependency
+			if jr.components != nil {
+				if boundary, contained := jr.components.BoundaryForMember(dependency); contained && boundary == normalizeLabelPreference(from, c.RepoName, from) && classifierFor(c).hasRole(r.Kind(), roleTestSuite) {
+					dependency = label.NoLabel
+				}
+			}
+			if dependency != label.NoLabel && pc.ResolveToJavaExports() {
+				projected := jr.projectImportProviders(c, pc, []resolve.FindResult{selected.Owner}, from, friendPackages, pkg)
+				dependency = projected[0].Label
+			}
+			if dependency != label.NoLabel {
+				labels.Add(simplifyLabel(c.RepoName, dependency, from))
+			}
 		}
 	}
 

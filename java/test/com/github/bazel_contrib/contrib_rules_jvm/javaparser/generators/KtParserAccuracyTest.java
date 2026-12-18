@@ -52,6 +52,29 @@ public class KtParserAccuracyTest {
     assertTrue(
         sameBatch.exportedTypes.contains("p.Result"),
         "Expected same-batch p.Result in exportedTypes: " + sameBatch.exportedTypes);
+    assertFalse(
+        sameBatch.defaultImportSamePackageTypes.contains("p.Result"),
+        "Same-batch declaration should not emit a default-import candidate: "
+            + sameBatch.defaultImportSamePackageTypes);
+  }
+
+  @Test
+  public void defaultImportInSplitPackageEmitsExactDeclarationCandidate(@TempDir Path root)
+      throws IOException {
+    ParsedPackageData splitPackage =
+        parseKotlin(root, "package p\nfun echo(r: Result): Result = r\n");
+    assertFalse(
+        splitPackage.usedTypes.contains("p.Result")
+            || splitPackage.exportedTypes.contains("p.Result"),
+        "Split-package bare Result must not pollute usedTypes/exportedTypes");
+    assertTrue(
+        splitPackage.defaultImportSamePackageTypes.contains("p.Result"),
+        "Expected p.Result in defaultImportSamePackageTypes: "
+            + splitPackage.defaultImportSamePackageTypes);
+    assertTrue(
+        splitPackage.defaultImportSamePackageExportedTypes.contains("p.Result"),
+        "Expected p.Result in defaultImportSamePackageExportedTypes: "
+            + splitPackage.defaultImportSamePackageExportedTypes);
   }
 
   @Test

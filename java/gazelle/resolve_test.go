@@ -3398,3 +3398,151 @@ java_library(
 		}
 	})
 }
+
+func TestDefaultImportSamePackageCandidateResolution(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := testConfig(t)
+	configs := c.Exts[languageName].(javaconfig.Configs)
+	configs["a"] = javaconfig.New(".")
+	configs["b"] = javaconfig.New(".")
+	javaLangImpl := &javaLang{mavenResolver: NewTestMavenResolver(), logger: zerolog.Nop()}
+	jr := NewResolver(javaLangImpl)
+
+	pkgP := types.NewPackageName("p")
+	pResult := types.NewClassName(pkgP, "Result")
+
+	// Case 1: Split-package target //a:result declares p.Result -> exact match binds deps & exports.
+	resultRule := rule.NewRule("kt_jvm_library", "result")
+	resultRule.SetPrivateAttr(packagesKey, []types.ResolvableJavaPackage{*types.NewResolvableJavaPackage(pkgP, false, false)})
+	resultRule.SetPrivateAttr(classesKey, []types.ClassName{pResult})
+
+	ixWithDecl := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jr })
+	ixWithDecl.AddRule(c, resultRule, &rule.File{Pkg: "a"})
+	ixWithDecl.Finish()
+
+	consumerWithDecl := rule.NewRule("kt_jvm_library", "echo")
+	consumerWithDecl.SetAttr("srcs", []string{"Echo.kt"})
+	jr.Resolve(c, ixWithDecl, nil, consumerWithDecl, types.ResolveInput{
+		PackageNames:                            sorted_set.NewSortedSetFn([]types.PackageName{pkgP}, types.PackageNameLess),
+		ImportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                         sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ExportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:                      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses:         sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		DefaultImportSamePackageExportedClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		AnnotationProcessors:                    sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "b", "echo"))
+
+	if got := consumerWithDecl.AttrStrings("deps"); !reflect.DeepEqual(got, []string{"//a:result"}) {
+		t.Fatalf("deps with split-package Result = %v, want [//a:result]", got)
+	}
+	if got := consumerWithDecl.AttrStrings("exports"); !reflect.DeepEqual(got, []string{"//a:result"}) {
+		t.Fatalf("exports with split-package Result = %v, want [//a:result]", got)
+	}
+	if javaLangImpl.hasHadErrors {
+		t.Fatal("unexpected resolver error when exact split-package Result exists")
+	}
+
+	// Case 2: Another target //a:other is in package p but does NOT declare p.Result ->
+	// must NOT fall back to whole-package resolution and must NOT report an unresolved error.
+	javaLangWithoutDecl := &javaLang{mavenResolver: NewTestMavenResolver(), logger: zerolog.Nop()}
+	jrWithoutDecl := NewResolver(javaLangWithoutDecl)
+	otherRule := rule.NewRule("kt_jvm_library", "other")
+	otherRule.SetPrivateAttr(packagesKey, []types.ResolvableJavaPackage{*types.NewResolvableJavaPackage(pkgP, false, false)})
+	otherRule.SetPrivateAttr(classesKey, []types.ClassName{types.NewClassName(pkgP, "Other")})
+
+	ixWithoutDecl := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jrWithoutDecl })
+	ixWithoutDecl.AddRule(c, otherRule, &rule.File{Pkg: "a"})
+	ixWithoutDecl.Finish()
+
+	consumerWithoutDecl := rule.NewRule("kt_jvm_library", "echo")
+	consumerWithoutDecl.SetAttr("srcs", []string{"Echo.kt"})
+	jrWithoutDecl.Resolve(c, ixWithoutDecl, nil, consumerWithoutDecl, types.ResolveInput{
+		PackageNames:                            sorted_set.NewSortedSetFn([]types.PackageName{pkgP}, types.PackageNameLess),
+		ImportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                         sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		ExportedPackageNames:                    sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:                      sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses:         sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		DefaultImportSamePackageExportedClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult}, types.ClassNameLess),
+		AnnotationProcessors:                    sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "b", "echo"))
+
+	if got := consumerWithoutDecl.AttrStrings("deps"); len(got) != 0 {
+		t.Fatalf("deps without Result declaration = %v, want empty (no whole-package fallback)", got)
+	}
+	if got := consumerWithoutDecl.AttrStrings("exports"); len(got) != 0 {
+		t.Fatalf("exports without Result declaration = %v, want empty", got)
+	}
+	if javaLangWithoutDecl.hasHadErrors {
+		t.Fatal("unexpected resolver error when default-import candidate has no same-package declaration")
+	}
+}
+
+func TestResolveOverrideTakesPrecedenceOverJavaStdlib(t *testing.T) {
+	c, langs, configurers := testConfig(t)
+	file, err := rule.LoadData("BUILD.bazel", "", []byte(
+		"# gazelle:resolve java javax.xml.bind.JAXBContext //third_party:jaxb\n",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configurer := range configurers {
+		configurer.Configure(c, "", file)
+		configurer.Configure(c, "demo", file)
+	}
+	resolvers, extensions := InitTestResolversAndExtensions(langs)
+	lang := langs[1].(*javaLang)
+	lang.mavenResolver = NewTestMavenResolver()
+	ix := resolve.NewRuleIndex(resolvers.Resolver, extensions...)
+	ix.Finish()
+
+	jaxbClass := types.NewClassName(types.NewPackageName("javax.xml.bind"), "JAXBContext")
+	consumer := rule.NewRule("java_library", "consumer")
+	consumer.SetAttr("srcs", []string{"Consumer.java"})
+	lang.Resolver.Resolve(c, ix, nil, consumer, types.ResolveInput{
+		PackageNames:         sorted_set.NewSortedSetFn([]types.PackageName{types.NewPackageName("demo")}, types.PackageNameLess),
+		ImportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{jaxbClass.PackageName()}, types.PackageNameLess),
+		ImportedClasses:      sorted_set.NewSortedSetFn([]types.ClassName{jaxbClass}, types.ClassNameLess),
+		ExportedPackageNames: sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ExportedClassNames:   sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		AnnotationProcessors: sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+	}, label.New("", "demo", "consumer"))
+
+	if got := consumer.AttrStrings("deps"); !reflect.DeepEqual(got, []string{"//third_party:jaxb"}) {
+		t.Fatalf("deps with stdlib class override = %v, want [//third_party:jaxb]", got)
+	}
+	if lang.hasHadErrors {
+		t.Fatal("unexpected resolver error when stdlib class override is configured")
+	}
+}
+
+func TestExportDependenciesHonorsDefaultImportClassOverride(t *testing.T) {
+	c, _, configurers := testConfig(t)
+	file, err := rule.LoadData("BUILD.bazel", "", []byte(
+		"# gazelle:resolve java p.Result //override:result\n",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configurer := range configurers {
+		configurer.Configure(c, "", file)
+	}
+	pkgP := types.NewPackageName("p")
+	pResult := types.NewClassName(pkgP, "Result")
+	pPair := types.NewClassName(pkgP, "Pair")
+
+	explicit, remaining := exportDependencies(c, label.New("", "b", "consumer"), nil, types.ResolveInput{
+		ImportedPackageNames:            sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess),
+		ImportedClasses:                 sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess),
+		DefaultImportSamePackageClasses: sorted_set.NewSortedSetFn([]types.ClassName{pResult, pPair}, types.ClassNameLess),
+	})
+
+	if want := []label.Label{label.New("", "override", "result")}; !reflect.DeepEqual(explicit, want) {
+		t.Fatalf("explicit deps = %v, want %v", explicit, want)
+	}
+	if want := []types.ClassName{pPair}; !reflect.DeepEqual(remaining.DefaultImportSamePackageClasses.SortedSlice(), want) {
+		t.Fatalf("remaining default-import candidates = %v, want %v", remaining.DefaultImportSamePackageClasses.SortedSlice(), want)
+	}
+}

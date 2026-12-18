@@ -18,11 +18,13 @@ type SourceFactsInput struct {
 	MainClasses      []types.ClassName
 	PerClassMetadata map[string]PerClassMetadataInput
 
-	ImportedPackages []types.PackageName
-	ImportedClasses  []types.ClassName
-	ExportedClasses  []types.ClassName
-	InternalClasses  []types.ClassName
-	DeclaredClasses  []types.ClassName
+	ImportedPackages                        []types.PackageName
+	ImportedClasses                         []types.ClassName
+	ExportedClasses                         []types.ClassName
+	DefaultImportSamePackageClasses         []types.ClassName
+	DefaultImportSamePackageExportedClasses []types.ClassName
+	InternalClasses                         []types.ClassName
+	DeclaredClasses                         []types.ClassName
 
 	AmbiguousInternalClasses []types.ClassName
 	HasInternalDeclarations  bool
@@ -57,17 +59,19 @@ func (m PerClassMetadata) FieldAnnotationClassNames() map[string][]types.ClassNa
 
 // SourceFacts is an immutable description of one source directory and package.
 type SourceFacts struct {
-	directory        string
-	sourceSet        SourceSet
-	files            []string
-	packageName      types.PackageName
-	mainClasses      []types.ClassName
-	perClassMetadata map[string]PerClassMetadata
-	importedPackages []types.PackageName
-	importedClasses  []types.ClassName
-	exportedClasses  []types.ClassName
-	internalClasses  []types.ClassName
-	declaredClasses  []types.ClassName
+	directory                               string
+	sourceSet                               SourceSet
+	files                                   []string
+	packageName                             types.PackageName
+	mainClasses                             []types.ClassName
+	perClassMetadata                        map[string]PerClassMetadata
+	importedPackages                        []types.PackageName
+	importedClasses                         []types.ClassName
+	exportedClasses                         []types.ClassName
+	defaultImportSamePackageClasses         []types.ClassName
+	defaultImportSamePackageExportedClasses []types.ClassName
+	internalClasses                         []types.ClassName
+	declaredClasses                         []types.ClassName
 
 	ambiguousInternalClasses []types.ClassName
 	hasInternalDeclarations  bool
@@ -82,17 +86,19 @@ func NewSourceFacts(input SourceFactsInput) (SourceFacts, error) {
 		return SourceFacts{}, fmt.Errorf("compilation: wildcard imports in %q are not supported: %v; use named imports", input.Directory, sortedUniqueStrings(input.WildcardImports))
 	}
 	return SourceFacts{
-		directory:        normaliseRel(input.Directory),
-		sourceSet:        input.SourceSet,
-		files:            sortedUniqueStrings(input.Files),
-		packageName:      input.PackageName,
-		mainClasses:      sortedUniqueClasses(input.MainClasses),
-		perClassMetadata: newPerClassMetadata(input.PerClassMetadata),
-		importedPackages: sortedUniquePackages(input.ImportedPackages),
-		importedClasses:  sortedUniqueClasses(input.ImportedClasses),
-		exportedClasses:  sortedUniqueClasses(input.ExportedClasses),
-		internalClasses:  sortedUniqueClasses(input.InternalClasses),
-		declaredClasses:  sortedUniqueClasses(input.DeclaredClasses),
+		directory:                               normaliseRel(input.Directory),
+		sourceSet:                               input.SourceSet,
+		files:                                   sortedUniqueStrings(input.Files),
+		packageName:                             input.PackageName,
+		mainClasses:                             sortedUniqueClasses(input.MainClasses),
+		perClassMetadata:                        newPerClassMetadata(input.PerClassMetadata),
+		importedPackages:                        sortedUniquePackages(input.ImportedPackages),
+		importedClasses:                         sortedUniqueClasses(input.ImportedClasses),
+		exportedClasses:                         sortedUniqueClasses(input.ExportedClasses),
+		defaultImportSamePackageClasses:         sortedUniqueClasses(input.DefaultImportSamePackageClasses),
+		defaultImportSamePackageExportedClasses: sortedUniqueClasses(input.DefaultImportSamePackageExportedClasses),
+		internalClasses:                         sortedUniqueClasses(input.InternalClasses),
+		declaredClasses:                         sortedUniqueClasses(input.DeclaredClasses),
 
 		ambiguousInternalClasses: sortedUniqueClasses(input.AmbiguousInternalClasses),
 		hasInternalDeclarations:  input.HasInternalDeclarations,
@@ -111,8 +117,14 @@ func (f SourceFacts) PerClassMetadata() map[string]PerClassMetadata {
 func (f SourceFacts) ImportedPackages() []types.PackageName { return clone(f.importedPackages) }
 func (f SourceFacts) ImportedClasses() []types.ClassName    { return clone(f.importedClasses) }
 func (f SourceFacts) ExportedClasses() []types.ClassName    { return clone(f.exportedClasses) }
-func (f SourceFacts) InternalClasses() []types.ClassName    { return clone(f.internalClasses) }
-func (f SourceFacts) DeclaredClasses() []types.ClassName    { return clone(f.declaredClasses) }
+func (f SourceFacts) DefaultImportSamePackageClasses() []types.ClassName {
+	return clone(f.defaultImportSamePackageClasses)
+}
+func (f SourceFacts) DefaultImportSamePackageExportedClasses() []types.ClassName {
+	return clone(f.defaultImportSamePackageExportedClasses)
+}
+func (f SourceFacts) InternalClasses() []types.ClassName { return clone(f.internalClasses) }
+func (f SourceFacts) DeclaredClasses() []types.ClassName { return clone(f.declaredClasses) }
 
 func (f SourceFacts) AmbiguousInternalClasses() []types.ClassName {
 	return clone(f.ambiguousInternalClasses)

@@ -299,6 +299,7 @@ func exportDependencies(c *config.Config, from label.Label, planned []string, in
 	packages, classes := input.ImportedPackageNames, input.ImportedClasses
 	input.ImportedPackageNames = sorted_set.NewSortedSetFn([]types.PackageName{}, types.PackageNameLess)
 	input.ImportedClasses = sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	input.DefaultImportSamePackageClasses = extractDefaultImportOverrides(c, input.DefaultImportSamePackageClasses, add)
 	namedPackages := make(map[types.PackageName]bool)
 	for _, class := range classes.SortedSlice() {
 		namedPackages[class.PackageName()] = true
@@ -321,4 +322,19 @@ func exportDependencies(c *config.Config, from label.Label, planned []string, in
 		}
 	}
 	return dependencies.SortedSlice(), input
+}
+
+func extractDefaultImportOverrides(c *config.Config, candidates *sorted_set.SortedSet[types.ClassName], add func(label.Label)) *sorted_set.SortedSet[types.ClassName] {
+	remaining := sorted_set.NewSortedSetFn([]types.ClassName{}, types.ClassNameLess)
+	if candidates == nil {
+		return remaining
+	}
+	for _, class := range candidates.SortedSlice() {
+		if override, found := findClassRuleWithOverride(c, class); found {
+			add(override)
+		} else {
+			remaining.Add(class)
+		}
+	}
+	return remaining
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/compilation"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/java"
+	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/sorted_set"
 	"github.com/bazel-contrib/rules_jvm/java/gazelle/private/types"
 )
 
@@ -39,20 +40,29 @@ func SourceFactsFromPackage(rel string, sourceSet compilation.SourceSet, pkg *ja
 	}
 
 	return compilation.NewSourceFacts(compilation.SourceFactsInput{
-		Directory:        rel,
-		SourceSet:        sourceSet,
-		Files:            files,
-		PackageName:      pkg.Name,
-		MainClasses:      pkg.Mains.SortedSlice(),
-		PerClassMetadata: metadata,
-		ImportedPackages: pkg.ImportedPackagesWithoutSpecificClasses.SortedSlice(),
-		ImportedClasses:  pkg.ImportedClasses.SortedSlice(),
-		ExportedClasses:  pkg.ExportedClasses.SortedSlice(),
-		InternalClasses:  pkg.InternalClasses.SortedSlice(),
-		DeclaredClasses:  pkg.DeclaredClasses.SortedSlice(),
+		Directory:                               rel,
+		SourceSet:                               sourceSet,
+		Files:                                   files,
+		PackageName:                             pkg.Name,
+		MainClasses:                             pkg.Mains.SortedSlice(),
+		PerClassMetadata:                        metadata,
+		ImportedPackages:                        pkg.ImportedPackagesWithoutSpecificClasses.SortedSlice(),
+		ImportedClasses:                         pkg.ImportedClasses.SortedSlice(),
+		ExportedClasses:                         pkg.ExportedClasses.SortedSlice(),
+		DefaultImportSamePackageClasses:         sortedClassSlice(pkg.DefaultImportSamePackageClasses),
+		DefaultImportSamePackageExportedClasses: sortedClassSlice(pkg.DefaultImportSamePackageExportedClasses),
+		InternalClasses:                         pkg.InternalClasses.SortedSlice(),
+		DeclaredClasses:                         pkg.DeclaredClasses.SortedSlice(),
 
 		AmbiguousInternalClasses: pkg.AmbiguousInternalClasses.SortedSlice(),
 		HasInternalDeclarations:  pkg.HasInternalDeclarations,
 		InternalAccessBoundary:   pkg.InternalAccessBoundary,
 	})
+}
+
+func sortedClassSlice(set *sorted_set.SortedSet[types.ClassName]) []types.ClassName {
+	if set == nil {
+		return nil
+	}
+	return set.SortedSlice()
 }

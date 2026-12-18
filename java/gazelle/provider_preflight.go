@@ -72,7 +72,38 @@ func (jr *Resolver) preflightProvider(ix *resolve.RuleIndex, from label.Label, r
 	}
 	depsOK := target.preflightAttr(jr, ix, "deps", record.imports.ImportedClasses)
 	exportsOK := target.preflightAttr(jr, ix, "exports", record.imports.ExportedClassNames)
-	return depsOK && exportsOK
+	defaultDepsOK := target.preflightExactAttr(jr, ix, "deps", record.imports.DefaultImportSamePackageClasses)
+	defaultExportsOK := target.preflightExactAttr(jr, ix, "exports", record.imports.DefaultImportSamePackageExportedClasses)
+	return depsOK && exportsOK && defaultDepsOK && defaultExportsOK
+}
+
+func (t providerPreflightTarget) preflightExactAttr(
+	jr *Resolver,
+	ix *resolve.RuleIndex,
+	attr string,
+	classes *sorted_set.SortedSet[types.ClassName],
+) bool {
+	if classes == nil {
+		return true
+	}
+	preferences := t.record.preferences[attr]
+	ok := true
+	for _, class := range classes.SortedSlice() {
+		if jr.implicitProviderClass(t.hasKotlinSources, t.from, attr, class) {
+			continue
+		}
+		if _, found := findClassRuleWithOverride(t.record.config, class); found {
+			continue
+		}
+		if java.IsStdlib(class.PackageName()) {
+			continue
+		}
+		if _, err := jr.selectExactProviderImport(t.record.config, t.pc, class, ix, t.from, t.testonly, preferences); err != nil {
+			jr.lang.logger.Error().Err(err).Stringer("from", t.from).Msg("ambiguous JVM import")
+			ok = false
+		}
+	}
+	return ok
 }
 
 func (t providerPreflightTarget) preflightAttr(

@@ -19,6 +19,17 @@ import (
 // self suppression; enclosing-class and package evidence cannot pre-empt an
 // exact match.
 func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config, class types.ClassName, ix *resolve.RuleIndex, from label.Label, testonly, ownPackage bool, preferences map[label.Label]struct{}) (candidates.Selection, error) {
+	return jr.selectProviderImportWithMode(c, pc, class, ix, from, testonly, ownPackage, preferences, false)
+}
+
+// selectExactProviderImport resolves a class strictly against exact class
+// declarations (local providers, rule index, or exact Maven class ownership)
+// with no enclosing-class or whole-package fallback.
+func (jr *Resolver) selectExactProviderImport(c *config.Config, pc *javaconfig.Config, class types.ClassName, ix *resolve.RuleIndex, from label.Label, testonly bool, preferences map[label.Label]struct{}) (candidates.Selection, error) {
+	return jr.selectProviderImportWithMode(c, pc, class, ix, from, testonly, false, preferences, true)
+}
+
+func (jr *Resolver) selectProviderImportWithMode(c *config.Config, pc *javaconfig.Config, class types.ClassName, ix *resolve.RuleIndex, from label.Label, testonly, ownPackage bool, preferences map[label.Label]struct{}, exactOnly bool) (candidates.Selection, error) {
 	var input []candidates.Candidate
 	localOwners := make(map[label.Label]bool)
 	addLocal := func(class types.ClassName, evidence candidates.Evidence) {
@@ -64,7 +75,7 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 			}
 		}
 	}
-	if enclosing := class.EnclosingClassNames(); len(enclosing) > 0 {
+	if enclosing := class.EnclosingClassNames(); !exactOnly && len(enclosing) > 0 {
 		for _, outer := range enclosing {
 			beforeLocal := len(input)
 			addLocal(outer, candidates.EnclosingClass)
@@ -94,7 +105,7 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 		}
 	}
 
-	if len(input) == 0 && !java.IsStdlib(class.PackageName()) {
+	if !exactOnly && len(input) == 0 && !java.IsStdlib(class.PackageName()) {
 		pkg := class.PackageName()
 		if pkg.Name == "com.google.devtools.build.runfiles" {
 			if runfilesLabel, err := label.Parse("@bazel_tools//tools/java/runfiles"); err == nil {
