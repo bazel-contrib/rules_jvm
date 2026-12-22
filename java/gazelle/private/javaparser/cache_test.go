@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	pb "github.com/bazel-contrib/rules_jvm/java/gazelle/private/javaparser/proto/gazelle/java/javaparser/v0"
 	"github.com/rs/zerolog"
@@ -301,10 +302,13 @@ type cacheTestClient struct {
 	duringParse func()
 }
 
-func (c *cacheTestClient) ParsePackage(_ context.Context, in *pb.ParsePackageRequest, _ ...grpc.CallOption) (*pb.Package, error) {
+func (c *cacheTestClient) ParsePackage(ctx context.Context, in *pb.ParsePackageRequest, _ ...grpc.CallOption) (*pb.Package, error) {
 	c.calls.Add(1)
 	if c.duringParse != nil {
 		c.duringParse()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if c.fail {
 		return nil, errors.New("parse failed")
@@ -424,5 +428,84 @@ func TestParseCacheSharesCompressionAcrossPackages(t *testing.T) {
 		if _, ok := c.get(cacheKey{byte(i + 1)}); !ok {
 			t.Fatalf("repeated metadata did not fit: missing entry %d", i)
 		}
+	}
+}
+
+func TestOnDemandCacheHitReturnsMetadataWhenKeepAliveFails(t *testing.T) {
+	dir, root := t.TempDir(), t.TempDir()
+	writeJavaFile(t, root, "src/A.java")
+	c := cacheForTest(t, dir, root, "v1", 32<<20)
+	request := &pb.ParsePackageRequest{Rel: "src", Files: []string{"A.java"}}
+	c.put(cacheKeyForTest(t, c, "A.java"), &pb.Package{Name: "example"})
+	c.started = time.Now().Add(-time.Minute)
+
+	client := &cacheTestClient{fail: true}
+	runner := &Runner{rpc: client, logger: zerolog.Nop(), cache: c}
+	for range 2 {
+		got, err := runner.parseOnDemand(context.Background(), request)
+		if err != nil || got.GetName() != "example" {
+			t.Fatalf("parseOnDemand = %v, %v; want cached example with nil error", got, err)
+		}
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("keepalive calls = %d, want 1", got)
+	}
+}
+
+func TestAllHitBatchReturnsMetadataWhenKeepAliveFails(t *testing.T) {
+	dir, root := t.TempDir(), t.TempDir()
+	writeJavaFile(t, root, "a/A.java")
+	writeJavaFile(t, root, "b/B.java")
+	c := cacheForTest(t, dir, root, "v1", 32<<20)
+	reqA := &pb.ParsePackageRequest{Rel: "a", Files: []string{"A.java"}}
+	reqB := &pb.ParsePackageRequest{Rel: "b", Files: []string{"B.java"}}
+	keyA, err := c.key(reqA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := c.key(reqB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.put(keyA, &pb.Package{Name: "pkg.a"})
+	c.put(keyB, &pb.Package{Name: "pkg.b"})
+	c.started = time.Now().Add(-time.Minute)
+
+	client := &cacheTestClient{fail: true}
+	runner := &Runner{rpc: client, logger: zerolog.Nop(), cache: c}
+	resp, err := runner.parseBatch(context.Background(), []*pb.ParsePackageRequest{reqA, reqB})
+	if err != nil {
+		t.Fatalf("parseBatch returned error: %v", err)
+	}
+	if resp.GetPackages()["a"].GetName() != "pkg.a" || resp.GetPackages()["b"].GetName() != "pkg.b" {
+		t.Fatalf("parseBatch packages = %v", resp.GetPackages())
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("keepalive calls = %d, want 1", got)
+	}
+}
+
+func TestKeepParserAliveRetriesAfterCanceledContext(t *testing.T) {
+	dir, root := t.TempDir(), t.TempDir()
+	writeJavaFile(t, root, "src/A.java")
+	c := cacheForTest(t, dir, root, "v1", 32<<20)
+	request := &pb.ParsePackageRequest{Rel: "src", Files: []string{"A.java"}}
+	c.put(cacheKeyForTest(t, c, "A.java"), &pb.Package{Name: "example"})
+	c.started = time.Now().Add(-time.Minute)
+
+	client := &cacheTestClient{}
+	runner := &Runner{rpc: client, logger: zerolog.Nop(), cache: c}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := runner.parseOnDemand(canceled, request)
+	if err != nil || got.GetName() != "example" {
+		t.Fatalf("canceled parseOnDemand = %v, %v", got, err)
+	}
+	got, err = runner.parseOnDemand(context.Background(), request)
+	if err != nil || got.GetName() != "example" {
+		t.Fatalf("live parseOnDemand = %v, %v", got, err)
+	}
+	if got := client.calls.Load(); got != 2 {
+		t.Fatalf("keepalive calls = %d, want 2 (retry after canceled context)", got)
 	}
 }

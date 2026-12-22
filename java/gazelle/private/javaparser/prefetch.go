@@ -63,7 +63,7 @@ func (r *Runner) StartPrefetch(c *config.Config, roots []SourceRoot, batchSize i
 		jobs := make(chan []*pb.ParsePackageRequest)
 		var workers sync.WaitGroup
 		var mu sync.Mutex
-		for i := 0; i < min(max(1, cap(r.parserSlots)), (len(packages)+batchSize-1)/batchSize); i++ {
+		for i := 0; i < min(max(1, cap(r.parserSlots)), batchCount(len(packages), batchSize)); i++ {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
@@ -95,8 +95,10 @@ func (r *Runner) StartPrefetch(c *config.Config, roots []SourceRoot, batchSize i
 				}
 			}()
 		}
-		for start := 0; start < len(packages); start += batchSize {
-			jobs <- packages[start:min(start+batchSize, len(packages))]
+		for remaining := packages; len(remaining) > 0; {
+			size := min(batchSize, len(remaining))
+			jobs <- remaining[:size]
+			remaining = remaining[size:]
 		}
 		close(jobs)
 		workers.Wait()
@@ -143,9 +145,7 @@ func (r *Runner) parsePackage(ctx context.Context, request *pb.ParsePackageReque
 			slices.Sort(files)
 			// Exclusions must use Gazelle's actual selection.
 			if slices.Equal(files, cached.files) && r.prefetch.matches(request.Rel, files, cached.snapshot) {
-				if err := r.keepParserAlive(ctx); err != nil {
-					return nil, err
-				}
+				r.keepParserAlive(ctx)
 				return cached.metadata, nil
 			}
 		}
@@ -284,7 +284,18 @@ func (r *Runner) parseBatchUncached(ctx context.Context, batch []*pb.ParsePackag
 	return r.rpc.ParseJavaPackages(ctx, &pb.ParseJavaPackagesRequest{Packages: batch}, grpc.MaxCallRecvMsgSize(64<<20))
 }
 
-func (r *Runner) keepParserAlive(ctx context.Context) error {
+func batchCount(total, batchSize int) int {
+	if total <= 0 || batchSize <= 0 {
+		return 0
+	}
+	batches := total / batchSize
+	if total%batchSize != 0 {
+		batches++
+	}
+	return batches
+}
+
+func (r *Runner) keepParserAlive(ctx context.Context) {
 	var started time.Time
 	var ping *atomic.Int64
 	if r.prefetch != nil {
@@ -292,16 +303,22 @@ func (r *Runner) keepParserAlive(ctx context.Context) error {
 	} else if r.cache != nil {
 		started, ping = r.cache.started, &r.cache.lastKeepAlive
 	} else {
-		return nil
+		return
 	}
 	now := time.Since(started).Nanoseconds()
 	last := ping.Load()
 	if now-last < int64(10*time.Second) || !ping.CompareAndSwap(last, now) {
-		return nil
+		return
 	}
 	// Reusing metadata must not let the parser's idle timeout expire before an uncached request.
-	_, err := r.parseOnDemand(ctx, &pb.ParsePackageRequest{})
-	return err
+	// Keepalive is best-effort: a failed ping must not discard validated cached metadata.
+	if _, err := r.parseUncached(ctx, &pb.ParsePackageRequest{}); err != nil {
+		if ctx.Err() != nil {
+			ping.CompareAndSwap(now, last)
+			return
+		}
+		r.logger.Debug().Err(err).Msg("could not keep Java parser alive")
+	}
 }
 
 func onlyJavaFiles(files []string) bool {
