@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.jetbrains.kotlin.lexer.KtTokens;
 import org.jetbrains.kotlin.name.FqName;
 import org.jetbrains.kotlin.name.Name;
 import org.jetbrains.kotlin.psi.KtClassOrObject;
@@ -93,6 +94,9 @@ final class KtBatchSummary {
     Set<String> declared =
         declaredTypesByPackage.computeIfAbsent(pkgName, unused -> new HashSet<>());
     for (KtDeclaration declaration : ktFile.getDeclarations()) {
+      if (declaration.hasModifier(KtTokens.PRIVATE_KEYWORD)) {
+        continue;
+      }
       String name = topLevelTypeName(declaration);
       if (name != null) {
         declared.add(name);

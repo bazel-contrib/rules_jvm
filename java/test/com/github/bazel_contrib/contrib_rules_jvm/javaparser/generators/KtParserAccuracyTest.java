@@ -55,6 +55,29 @@ public class KtParserAccuracyTest {
   }
 
   @Test
+  public void privateTopLevelTypeDoesNotShadowDefaultImportInOtherFiles(@TempDir Path root)
+      throws IOException {
+    Path privateResultFile = root.resolve("PrivateResult.kt");
+    Path consumerFile = root.resolve("Consumer.kt");
+    Files.writeString(
+        privateResultFile,
+        "package p\n"
+            + "private class Result(val ok: Boolean)\n"
+            + "private fun own(): Result = Result(true)\n");
+    Files.writeString(
+        consumerFile, "package p\nfun consume(r: Result<String>): Result<String> = r\n");
+
+    ParsedPackageData data = parser.parseClasses(List.of(privateResultFile, consumerFile));
+    assertFalse(
+        data.usedTypes.contains("p.Result"),
+        "Private top-level Result must not shadow kotlin.Result in other files: " + data.usedTypes);
+    assertFalse(
+        data.exportedTypes.contains("p.Result"),
+        "Private top-level Result must not leak into exportedTypes from other files: "
+            + data.exportedTypes);
+  }
+
+  @Test
   public void explicitImportOutranksFileLevelDeclarationWhileInnerScopeShadows(@TempDir Path root)
       throws IOException {
     ParsedPackageData data =
@@ -186,6 +209,38 @@ public class KtParserAccuracyTest {
     assertFalse(
         data.usedTypes.contains("helper.work"),
         "Enclosing property helper must shadow helper.work(): " + data.usedTypes);
+  }
+
+  @Test
+  public void primaryConstructorDefaultValueSeesEarlierParamsOnlyAndNotInMemberFunctions(
+      @TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package p\n"
+                + "class Example(\n"
+                + "  com: Any,\n"
+                + "  first: Unit = com.tools.configure(),\n"
+                + "  second: Unit = org.tools.later(),\n"
+                + "  org: Any = Unit,\n"
+                + ") {\n"
+                + "  fun member() {\n"
+                + "    com.tools.fromMember()\n"
+                + "  }\n"
+                + "}\n");
+
+    assertFalse(
+        data.usedTypes.contains("com.tools.configure"),
+        "Earlier primary-constructor param com must shadow com.tools.configure() in default value: "
+            + data.usedTypes);
+    assertTrue(
+        data.usedTypes.contains("org.tools.later"),
+        "Later primary-constructor param org must not shadow earlier default value: "
+            + data.usedTypes);
+    assertTrue(
+        data.usedTypes.contains("com.tools.fromMember"),
+        "Non-property primary-constructor param com must not shadow member function body: "
+            + data.usedTypes);
   }
 
   @Test

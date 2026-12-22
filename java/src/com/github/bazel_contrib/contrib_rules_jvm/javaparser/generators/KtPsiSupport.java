@@ -29,6 +29,7 @@ import org.jetbrains.kotlin.psi.KtLiteralStringTemplateEntry;
 import org.jetbrains.kotlin.psi.KtNamedFunction;
 import org.jetbrains.kotlin.psi.KtObjectDeclaration;
 import org.jetbrains.kotlin.psi.KtParameter;
+import org.jetbrains.kotlin.psi.KtPrimaryConstructor;
 import org.jetbrains.kotlin.psi.KtProperty;
 import org.jetbrains.kotlin.psi.KtPropertyAccessor;
 import org.jetbrains.kotlin.psi.KtSecondaryConstructor;
@@ -329,16 +330,39 @@ final class KtPsiSupport {
     }
 
     private boolean isBoundInPrimaryConstructor(KtClassOrObject clazz) {
-      boolean inInitOrSuper = isInClassInitializerScope(clazz);
+      KtParameter enclosingDefault = enclosingPrimaryConstructorDefaultParameter(clazz);
+      boolean nonPropertyVisible = enclosingDefault != null || isInClassInitializerScope(clazz);
       for (KtParameter param : clazz.getPrimaryConstructorParameters()) {
+        if (param == enclosingDefault) {
+          break;
+        }
         if (!name.equals(param.getName())) {
           continue;
         }
-        if (param.hasValOrVar() || inInitOrSuper) {
+        if (param.hasValOrVar() || nonPropertyVisible) {
           return true;
         }
       }
       return false;
+    }
+
+    @Nullable
+    private KtParameter enclosingPrimaryConstructorDefaultParameter(KtClassOrObject clazz) {
+      KtPrimaryConstructor primaryConstructor = clazz.getPrimaryConstructor();
+      if (primaryConstructor == null) {
+        return null;
+      }
+      PsiElement child = site;
+      for (PsiElement current = site.getParent();
+          current != null && current != clazz;
+          child = current, current = current.getParent()) {
+        if (current instanceof KtParameter
+            && current.getParent() == primaryConstructor.getValueParameterList()) {
+          KtParameter param = (KtParameter) current;
+          return child == param.getDefaultValue() ? param : null;
+        }
+      }
+      return null;
     }
 
     private boolean isInClassInitializerScope(KtClassOrObject clazz) {
