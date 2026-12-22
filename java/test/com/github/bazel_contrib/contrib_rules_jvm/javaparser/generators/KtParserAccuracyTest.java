@@ -244,6 +244,39 @@ public class KtParserAccuracyTest {
   }
 
   @Test
+  public void primaryConstructorDefaultValueExcludesBodyPropertiesButKeepsCompanionScope(
+      @TempDir Path root) throws IOException {
+    ParsedPackageData data =
+        parseKotlin(
+            root,
+            "package p\n"
+                + "class Example(\n"
+                + "  first: Unit = com.tools.setup(),\n"
+                + "  second: Unit = net.tools.fromCompanion(),\n"
+                + ") {\n"
+                + "  val com: Any = Unit\n"
+                + "  fun member() {\n"
+                + "    com.tools.inBody()\n"
+                + "  }\n"
+                + "  companion object {\n"
+                + "    val net: Any = Unit\n"
+                + "  }\n"
+                + "}\n");
+
+    assertTrue(
+        data.usedTypes.contains("com.tools.setup"),
+        "Class-body property com must not shadow primary-constructor default value: "
+            + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("net.tools.fromCompanion"),
+        "Companion-object property net must still shadow primary-constructor default value: "
+            + data.usedTypes);
+    assertFalse(
+        data.usedTypes.contains("com.tools.inBody"),
+        "Class-body property com must still shadow member function body: " + data.usedTypes);
+  }
+
+  @Test
   public void fileJvmNameParsedFromPsiSupportsPositionalNamedAndGroupedForms(@TempDir Path root)
       throws IOException {
     assertFileMainClass(

@@ -315,10 +315,11 @@ final class KtPsiSupport {
     }
 
     private boolean isBoundInClassOrObject(KtClassOrObject clazz) {
-      if (isBoundInPrimaryConstructor(clazz)) {
+      KtParameter enclosingDefault = enclosingPrimaryConstructorDefaultParameter(clazz);
+      if (isBoundInPrimaryConstructor(clazz, enclosingDefault)) {
         return true;
       }
-      if (isBoundInDeclarations(clazz.getDeclarations())) {
+      if (enclosingDefault == null && isBoundInDeclarations(clazz.getDeclarations())) {
         return true;
       }
       for (KtObjectDeclaration companion : clazz.getCompanionObjects()) {
@@ -329,8 +330,8 @@ final class KtPsiSupport {
       return false;
     }
 
-    private boolean isBoundInPrimaryConstructor(KtClassOrObject clazz) {
-      KtParameter enclosingDefault = enclosingPrimaryConstructorDefaultParameter(clazz);
+    private boolean isBoundInPrimaryConstructor(
+        KtClassOrObject clazz, @Nullable KtParameter enclosingDefault) {
       boolean nonPropertyVisible = enclosingDefault != null || isInClassInitializerScope(clazz);
       for (KtParameter param : clazz.getPrimaryConstructorParameters()) {
         if (param == enclosingDefault) {
