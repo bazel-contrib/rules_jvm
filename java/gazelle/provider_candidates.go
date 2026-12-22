@@ -64,13 +64,23 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 			}
 		}
 	}
-	if nested {
-		outer := types.NewClassName(class.PackageName(), class.BareOuterClassName())
-		addLocal(outer, candidates.EnclosingClass)
+	if enclosing := class.EnclosingClassNames(); len(enclosing) > 0 {
+		for _, outer := range enclosing {
+			beforeLocal := len(input)
+			addLocal(outer, candidates.EnclosingClass)
+			if len(input) > beforeLocal {
+				break
+			}
+		}
 		// Source declarations replace aliases from generated and published jars.
 		if len(input) == 0 {
-			for _, match := range ix.FindRulesByImportWithConfig(c, resolve.ImportSpec{Lang: languageName, Imp: outer.FullyQualifiedClassName()}, languageName) {
-				input = append(input, candidates.Candidate{Match: match, Evidence: candidates.EnclosingClass})
+			for _, outer := range enclosing {
+				for _, match := range ix.FindRulesByImportWithConfig(c, resolve.ImportSpec{Lang: languageName, Imp: outer.FullyQualifiedClassName()}, languageName) {
+					input = append(input, candidates.Candidate{Match: match, Evidence: candidates.EnclosingClass})
+				}
+				if len(input) > 0 {
+					break
+				}
 			}
 		}
 		if len(input) == 0 && mavenResolver != nil && !java.IsStdlib(class.PackageName()) {
@@ -100,46 +110,20 @@ func (jr *Resolver) selectProviderImport(c *config.Config, pc *javaconfig.Config
 				input = append(input, candidates.Candidate{Match: resolve.FindResult{Label: owner}, Evidence: candidates.Package})
 			}
 		}
-		if len(input) == 0 && !ownPackage {
-			var pkgMatches []resolve.FindResult
-			if jr.components != nil {
-				for _, p := range jr.components.Registry().ProvidersForPackage(pkg) {
-					if !testonly && p.SourceSet() != productionSourceSet {
-						continue
-					}
-					if !pc.ResolveToJavaExports() && jr.isPublicBoundary(p.Label()) {
-						continue
-					}
-					// Test-suite helpers only participate at exact-class evidence; a missing
-					// class may be a top-level function in a production library, not a helper.
-					if classifierFor(c).hasRole(p.Kind(), roleTestSuite) || (p.SourceSet() == supportSourceSet && strings.HasSuffix(p.Label().Name, "-test-lib")) {
-						continue
-					}
-					pkgMatches = append(pkgMatches, resolve.FindResult{Label: p.Label(), Embeds: jr.components.EmbedClosure(p.Label())})
+		if len(input) == 0 {
+			for _, candidatePkg := range class.CandidatePackageNames() {
+				if ownPackage && candidatePkg == pkg {
+					continue
 				}
-			}
-			isLocalPkg := len(pkgMatches) > 0
-			if !isLocalPkg {
-				spec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(pkg, false, false).String()}
-				for _, match := range ix.FindRulesByImportWithConfig(c, spec, languageName) {
-					if !pc.ResolveToJavaExports() && jr.isPublicBoundary(match.Label) {
-						continue
-					}
-					pkgMatches = append(pkgMatches, match)
+				match, isLocalPkg, ok := jr.findSinglePackageProvider(c, pc, candidatePkg, ix, from, testonly)
+				if !ok {
+					continue
 				}
-			}
-			pkgMatches = dedupeFindResults(pkgMatches, c.RepoName, from)
-			if pc.ResolveToJavaExports() && len(pkgMatches) > 1 {
-				pkgMatches = jr.tryResolvingToJavaExport(pkgMatches, c.RepoName, from)
-			}
-			// Only fall back to a package owner when it resolves unambiguously to a
-			// single target (e.g. Kotlin top-level functions). Split packages with an
-			// undeclared symbol must not trigger a false ambiguity error.
-			if len(pkgMatches) == 1 {
 				if isLocalPkg {
-					localOwners[pkgMatches[0].Label] = true
+					localOwners[match.Label] = true
 				}
-				input = append(input, candidates.Candidate{Match: pkgMatches[0], Evidence: candidates.Package})
+				input = append(input, candidates.Candidate{Match: match, Evidence: candidates.Package})
+				break
 			}
 		}
 	}
@@ -216,8 +200,49 @@ func (jr *Resolver) preferredExistingProviderCandidate(labels []label.Label, pre
 	return preferredExistingClassCandidate(labels, preferredOwners, c.RepoName, from)
 }
 
+func (jr *Resolver) findSinglePackageProvider(c *config.Config, pc *javaconfig.Config, pkg types.PackageName, ix *resolve.RuleIndex, from label.Label, testonly bool) (resolve.FindResult, bool, bool) {
+	var pkgMatches []resolve.FindResult
+	if jr.components != nil {
+		for _, p := range jr.components.Registry().ProvidersForPackage(pkg) {
+			if !testonly && p.SourceSet() != productionSourceSet {
+				continue
+			}
+			if !pc.ResolveToJavaExports() && jr.isPublicBoundary(p.Label()) {
+				continue
+			}
+			// Test-suite helpers only participate at exact-class evidence; a missing
+			// class may be a top-level function in a production library, not a helper.
+			if classifierFor(c).hasRole(p.Kind(), roleTestSuite) || (p.SourceSet() == supportSourceSet && strings.HasSuffix(p.Label().Name, "-test-lib")) {
+				continue
+			}
+			pkgMatches = append(pkgMatches, resolve.FindResult{Label: p.Label(), Embeds: jr.components.EmbedClosure(p.Label())})
+		}
+	}
+	isLocalPkg := len(pkgMatches) > 0
+	if !isLocalPkg {
+		spec := resolve.ImportSpec{Lang: languageName, Imp: types.NewResolvableJavaPackage(pkg, false, false).String()}
+		for _, match := range ix.FindRulesByImportWithConfig(c, spec, languageName) {
+			if !pc.ResolveToJavaExports() && jr.isPublicBoundary(match.Label) {
+				continue
+			}
+			pkgMatches = append(pkgMatches, match)
+		}
+	}
+	pkgMatches = dedupeFindResults(pkgMatches, c.RepoName, from)
+	if pc.ResolveToJavaExports() && len(pkgMatches) > 1 {
+		pkgMatches = jr.tryResolvingToJavaExport(pkgMatches, c.RepoName, from)
+	}
+	// Only fall back to a package owner when it resolves unambiguously to a
+	// single target (e.g. Kotlin top-level functions). Split packages with an
+	// undeclared symbol must not trigger a false ambiguity error.
+	if len(pkgMatches) != 1 {
+		return resolve.FindResult{}, false, false
+	}
+	return pkgMatches[0], isLocalPkg, true
+}
+
 func (jr *Resolver) implicitProviderClass(hasKotlinSources bool, from label.Label, attr string, class types.ClassName) bool {
-	if hasKotlinSources && kotlin.IsStdlib(class.PackageName()) {
+	if hasKotlinSources && kotlin.IsStdlibClass(class) {
 		return true
 	}
 	if attr != "exports" {

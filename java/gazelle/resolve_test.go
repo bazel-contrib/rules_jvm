@@ -1640,6 +1640,99 @@ func TestResolveMavenWholePackageClassPrefersKotlinReflectionFunction(t *testing
 	}
 }
 
+func TestKotlinReflectStdlibAndSyntheticKFunctionResolution(t *testing.T) {
+	c, _, _ := testConfig(t)
+	javaLangImpl := &javaLang{mavenResolver: NewTestMavenResolver()}
+	jr := NewResolver(javaLangImpl)
+	ix := resolve.NewRuleIndex(func(*rule.Rule, string) resolve.Resolver { return jr })
+	pc := javaconfig.New(".")
+
+	kClass := mustParseResolveClass(t, "kotlin.reflect.KClass")
+	kFunction := mustParseResolveClass(t, "kotlin.reflect.KFunction3")
+	kClasses := mustParseResolveClass(t, "kotlin.reflect.full.KClasses")
+
+	t.Run("synthetic KFunction3 routes to kotlin-reflect", func(t *testing.T) {
+		r := rule.NewRule("kt_jvm_library", "consumer")
+		r.SetAttr("srcs", []string{"Consumer.kt"})
+		jr.populateAttr(
+			c, pc, r, "deps",
+			sorted_set.NewSortedSetFn([]types.PackageName{kClass.PackageName()}, types.PackageNameLess),
+			sorted_set.NewSortedSetFn([]types.ClassName{kClass, kFunction}, types.ClassNameLess),
+			ix, false, label.New("", "app", "consumer"), nil,
+		)
+		wantReflect := maven.LabelFromArtifact("maven", "org.jetbrains.kotlin:kotlin-reflect").String()
+		if gotDeps := r.AttrStrings("deps"); !reflect.DeepEqual(gotDeps, []string{wantReflect}) {
+			t.Fatalf("deps for KClass + KFunction3 = %v, want [%s]", gotDeps, wantReflect)
+		}
+		if javaLangImpl.hasHadErrors {
+			t.Fatal("expected no resolution errors for KClass + KFunction3")
+		}
+	})
+
+	t.Run("root kotlin.reflect.KClass stays implicit stdlib", func(t *testing.T) {
+		rStdlib := rule.NewRule("kt_jvm_library", "stdlib_only")
+		rStdlib.SetAttr("srcs", []string{"StdlibOnly.kt"})
+		jr.populateAttr(
+			c, pc, rStdlib, "deps",
+			sorted_set.NewSortedSetFn([]types.PackageName{kClass.PackageName()}, types.PackageNameLess),
+			sorted_set.NewSortedSetFn([]types.ClassName{kClass}, types.ClassNameLess),
+			ix, false, label.New("", "app", "stdlib_only"), nil,
+		)
+		if got := rStdlib.AttrStrings("deps"); len(got) != 0 {
+			t.Fatalf("deps for KClass alone = %v, want empty", got)
+		}
+	})
+
+	t.Run("kotlin.reflect.full is not implicit stdlib", func(t *testing.T) {
+		if jr.implicitProviderClass(true, label.New("", "app", "consumer"), "deps", kClasses) {
+			t.Fatal("expected kotlin.reflect.full.KClasses not to be implicit stdlib")
+		}
+	})
+}
+
+func mustParseResolveClass(t *testing.T, fqn string) types.ClassName {
+	t.Helper()
+	parsed, err := types.ParseClassName(fqn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *parsed
+}
+
+func TestUppercasePackageEnclosingAndOverrideResolution(t *testing.T) {
+	c, _, _ := testConfig(t)
+	wantWidget := label.New("", "vendor", "widget")
+	wantPkg := label.New("", "vendor", "api")
+
+	c.Repos = nil
+	c.Exts[languageName] = javaconfig.New(".")
+	// Class override on com.Example.api.Widget should match nested com.Example.api.Widget.Builder.
+	// Package override on com.Example.api should match com.Example.api.Helper.
+	widgetNested, err := types.ParseClassName("com.Example.api.Widget.Builder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperClass, err := types.ParseClassName("com.Example.api.Helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directives := []rule.Directive{
+		{Key: "resolve", Value: "java com.Example.api.Widget //vendor:widget"},
+		{Key: "resolve", Value: "java com.Example.api //vendor:api"},
+	}
+	// Apply resolve directives via standard Gazelle config override map.
+	resolveConfigurer := &resolve.Configurer{}
+	resolveConfigurer.Configure(c, "", &rule.File{Directives: directives})
+
+	if got, found := findClassRuleWithOverride(c, *widgetNested); !found || got != wantWidget {
+		t.Fatalf("findClassRuleWithOverride(%q) = (%s, %v), want (%s, true)", widgetNested.FullyQualifiedClassName(), got, found, wantWidget)
+	}
+	if got, found := findPackageRuleWithOverride(c, *helperClass); !found || got != wantPkg {
+		t.Fatalf("findPackageRuleWithOverride(%q) = (%s, %v), want (%s, true)", helperClass.FullyQualifiedClassName(), got, found, wantPkg)
+	}
+}
+
 func TestProtoSplitPackageClassResolution(t *testing.T) {
 	c, langs, _ := testConfig(t)
 

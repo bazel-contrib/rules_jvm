@@ -529,3 +529,25 @@ func newLargeDependencyGraphResolver(t testing.TB, size int) *resolver {
 	r.dependencies[previous] = []string{"z:root", "a:companion"}
 	return r
 }
+
+func TestResolveClassMatchesUppercasePackageEnclosingClass(t *testing.T) {
+	configured, err := NewResolver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := configured.(*resolver)
+	r.classIndex["com.Example.api.Widget"] = []string{"com.example:widget"}
+
+	nested, err := types.ParseClassName("com.Example.api.Widget.Builder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.ResolveClass(*nested, nil, "maven")
+	if err != nil {
+		t.Fatalf("ResolveClass() err = %v", err)
+	}
+	want := LabelFromArtifact("maven", "com.example:widget")
+	if got != want {
+		t.Fatalf("ResolveClass(%q) = %s, want %s", nested.FullyQualifiedClassName(), got, want)
+	}
+}

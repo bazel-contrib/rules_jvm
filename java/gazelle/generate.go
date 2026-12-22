@@ -1332,7 +1332,7 @@ func accumulateJavaFile(cfg *javaconfig.Config, testJavaFiles, testHelperJavaFil
 		annotationClassNames := make(map[string]struct{})
 		// We attribute annotations on inner classes as if they apply to the outer class, so we need to strip inner class names when comparing.
 		for class, metadataForClass := range perClassMetadata {
-			className, err := types.ParseClassName(class)
+			className, err := types.ParseClassNameInPackage(class, file.ClassName().PackageName())
 			if err != nil {
 				log.Warn().Err(err).Str("class-name", class).Msg("Failed to parse class name which was seen to have an annotation")
 				continue

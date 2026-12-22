@@ -412,13 +412,23 @@ func addDependencies(units []CompilationUnit, sets []SourceSetPlan) {
 			for _, importedClass := range fact.importedClasses {
 				owners := visibleOwners(classOwners[importedClass.FullyQualifiedClassName()])
 				if len(owners) == 0 {
-					owners = visibleOwners(classOwners[importedClass.FullyQualifiedOuterClassName()])
+					for _, enclosing := range importedClass.EnclosingClassNames() {
+						owners = visibleOwners(classOwners[enclosing.FullyQualifiedClassName()])
+						if len(owners) > 0 {
+							break
+						}
+					}
 				}
 				if len(owners) == 0 {
 					// TODO: Supply exact provider ownership before this fallback. Maven and
 					// generated classes can otherwise add local edges and force SCC merges
 					// that later resolution cannot undo.
-					owners = visibleOwners(packageOwners[importedClass.PackageName()])
+					for _, candidatePkg := range importedClass.CandidatePackageNames() {
+						owners = visibleOwners(packageOwners[candidatePkg])
+						if len(owners) > 0 {
+							break
+						}
+					}
 				}
 				addOwners(owners)
 			}
